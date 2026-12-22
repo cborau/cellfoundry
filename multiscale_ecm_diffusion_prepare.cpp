@@ -58,7 +58,7 @@ FLAMEGPU_AGENT_FUNCTION(multiscale_ecm_diffusion_prepare, flamegpu::MessageNone,
     // One owner per voxel. Reset before, never during, the CELL scatter.
     const int voxel = FLAMEGPU->getVariable<int>("grid_lin_id");
     auto source = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("C_SP_MACRO");
-    auto loss = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("EXCHANGE_LOSS");
+    auto loss = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("C_SP_LOSS_MACRO");
     auto offset = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("EXCHANGE_OFFSET");
     for (int i = 0; i < N_SPECIES; i++) {
       source[i][voxel].exchange(0.0f);

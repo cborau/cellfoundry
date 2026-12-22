@@ -49,7 +49,7 @@ evolving concentration throughout. With cells enabled, C_SP_MACRO has two uses.
     After L5_Diffusion_Commit     Final concentration copied from ECM.C_sp
 
 This reuse saves one float32 array of size N_SPECIES * ECM_POPULATION_SIZE.
-EXCHANGE_LOSS holds B [1/s]. Where B is positive, EXCHANGE_OFFSET stores
+C_SP_LOSS_MACRO holds B [1/s]. Where B is positive, EXCHANGE_OFFSET stores
 the mean concentration over the substep endpoints minus the final value.
 Without cells the solver skips rate collection and accounting. C_SP_MACRO
 keeps the published concentration until the final commit.
@@ -228,7 +228,7 @@ class DiffusionEngine:
     def _register_exchange(self):
         """Allocate shared voxel buffers and retain each cell's own transfer coefficients."""
         # model.py declares C_SP_MACRO. These two arrays have the same dimensions.
-        for name in ("EXCHANGE_LOSS", "EXCHANGE_OFFSET"):
+        for name in ("C_SP_LOSS_MACRO", "EXCHANGE_OFFSET"):
             self.model.Environment().newMacroPropertyFloat(name, self.size, self.config["ECM_POPULATION_SIZE"])
         cell = self.model.Agent("CELL")
         cell.newVariableUInt8("exchange_error", 0)
@@ -273,7 +273,7 @@ class DiffusionEngine:
         if group.early_exit:
             ecm.newVariableUInt8("diffusion_pending", 0)
             ecm.newVariableUInt8("diffusion_changed", 0)
-        buffers = ("C_SP_MACRO", "EXCHANGE_LOSS", "EXCHANGE_OFFSET") if self.cells else ()
+        buffers = ("C_SP_MACRO", "C_SP_LOSS_MACRO", "EXCHANGE_OFFSET") if self.cells else ()
         if self.cells:
             ecm.newVariableInt("grid_lin_id")
         for buffer in buffers:

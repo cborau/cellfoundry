@@ -15,7 +15,7 @@
  * Outputs:
  *   - CELL `exchange_voxel`, `exchange_source[i] = a` [amount/s] and `exchange_loss[i] = b` [volume/s]
  *   - Voxel `C_SP_MACRO[i][voxel] = A = sum(a) / ECM_VOXEL_VOLUME` [concentration/s]
- *   - Voxel `EXCHANGE_LOSS[i][voxel] = B = sum(b) / ECM_VOXEL_VOLUME` [1/s]
+ *   - Voxel `C_SP_LOSS_MACRO[i][voxel] = B = sum(b) / ECM_VOXEL_VOLUME` [1/s]
  *   - CELL `exchange_error` flags invalid geometry, amounts or rates before diffusion starts.
  *
  * Notes:
@@ -70,7 +70,7 @@ FLAMEGPU_AGENT_FUNCTION(multiscale_cell_exchange, flamegpu::MessageArray3D, flam
   // Between L5_Diffusion_Prepare and L5_Diffusion_Commit these arrays hold
   // the coefficients A and B. The ECM agent advances C from its own C_sp.
   auto source = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("C_SP_MACRO");
-  auto loss = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("EXCHANGE_LOSS");
+  auto loss = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("C_SP_LOSS_MACRO");
   for (int i = 0; i < N_SPECIES; i++) {
     // sat is the concentration at which the production term vanishes.
     // The substep solver supplies the actual extracellular concentration C.

@@ -12,7 +12,7 @@
  *   - DIFFUSION_ACTIVE_SPECIES, TIME_STEP_DIFFUSION and ECM_AGENTS_PER_DIR
  *   - HETEROGENEOUS_DIFFUSION, DIFFUSION_COEFF_MULTI, ECM_DEGRADATION_RATE_MULTI
  *   - DIFFUSION_CFL_SAFETY
- *   - Optional aggregate source in C_SP_MACRO and linear loss in EXCHANGE_LOSS
+ *   - Optional aggregate source in C_SP_MACRO and linear loss in C_SP_LOSS_MACRO
  *   - Planned substeps, residual check interval and tolerances
  *
  * Outputs:
@@ -129,7 +129,7 @@ FLAMEGPU_AGENT_FUNCTION(multiscale_ecm_diffusion_step, flamegpu::MessageArray3D,
     if (include_cells) {
       const int voxel = FLAMEGPU->getVariable<int>("grid_lin_id");
       auto sources = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("C_SP_MACRO");
-      auto losses = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("EXCHANGE_LOSS");
+      auto losses = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("C_SP_LOSS_MACRO");
       source = sources[i][voxel];
       loss = losses[i][voxel];
       // For all cells sharing this voxel, dC/dt = source - loss*C.

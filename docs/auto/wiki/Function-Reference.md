@@ -947,7 +947,7 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
 - ⬆️ **Outputs:**
   - CELL `exchange_voxel`, `exchange_source[i] = a` [amount/s] and `exchange_loss[i] = b` [volume/s]
   - Voxel `C_SP_MACRO[i][voxel] = A = sum(a) / ECM_VOXEL_VOLUME` [concentration/s]
-  - Voxel `EXCHANGE_LOSS[i][voxel] = B = sum(b) / ECM_VOXEL_VOLUME` [1/s]
+  - Voxel `C_SP_LOSS_MACRO[i][voxel] = B = sum(b) / ECM_VOXEL_VOLUME` [1/s]
   - CELL `exchange_error` flags invalid geometry, amounts or rates before diffusion starts.
 - 📝 **Notes:**
   - For cell volume V, effective production rate p, uptake rate u and target S, `a = V*p*S` and `b = V*(p + u)`.
@@ -1024,7 +1024,7 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
   - DIFFUSION_ACTIVE_SPECIES, TIME_STEP_DIFFUSION and ECM_AGENTS_PER_DIR
   - HETEROGENEOUS_DIFFUSION, DIFFUSION_COEFF_MULTI, ECM_DEGRADATION_RATE_MULTI
   - DIFFUSION_CFL_SAFETY
-  - Optional aggregate source in C_SP_MACRO and linear loss in EXCHANGE_LOSS
+  - Optional aggregate source in C_SP_MACRO and linear loss in C_SP_LOSS_MACRO
   - Planned substeps, residual check interval and tolerances
 - ⬆️ **Outputs:**
   - Updated agent C_sp for the active species only
