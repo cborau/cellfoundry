@@ -94,6 +94,11 @@ def validate(output):
             "TIME_STEP_DIFFUSION": [.25, .5, 1.], "RG_COMMIT_RATE": 0.000321,
             "RG_ADHESION_MATRIX[8]": 1.75, "MIN_ROSETTE_SIZE": 2,
         }),
+        ("radial_glia_exchange", "radial_glia", {
+            "RG_COMMIT_RATE": 0.000321, "MIN_ROSETTE_SIZE": 2,
+            "TIME_STEP_DIFFUSION": [.05, .5, 1.], "DIFFUSION_AGGREGATE_EXCHANGE": True,
+            "DIFFUSION_EARLY_EXIT": [True, False, False], "DIFFUSION_CHECK_INTERVAL": 5,
+        }),
     ]
     report = {}
     original_cwd = Path.cwd()
@@ -144,6 +149,11 @@ def validate(output):
                 assert points == common["N_CELLS"], (name, vtk, points)
             config = results["MODEL_CONFIG"]
             assert config.VARIANT_NAME == variant
+            if name == "radial_glia_exchange":
+                assert config.DIFFUSION_AGGREGATE_EXCHANGE
+                assert config.DIFFUSION_EARLY_EXIT == [True, False, False]
+                assert all(0 < row["executed"] <= row["planned"] for row in config.DIFFUSION_STATISTICS)
+                assert sum(len(row["species"]) for row in config.DIFFUSION_STATISTICS) == 3
             if variant == "radial_glia":
                 metrics = results["RG_ROSETTE_METRICS_OVER_TIME"]
                 assert metrics["step"].tolist() == [1, 2, 3]

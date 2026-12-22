@@ -31,7 +31,7 @@ from helper_module import reject_trial
 overrides = json.loads(Path(sys.argv[sys.argv.index("--overrides") + 1]).read_text())
 output = Path(sys.argv[sys.argv.index("--result-dir") + 1])
 tree = ast.parse((Path(ROOT_PATH) / "model.py").read_text(encoding="utf-8"))
-definitions = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in ("CheckFNODEStability", "CheckDiffusionStability")]
+definitions = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in ("CheckFNODEStability", "CheckDiffusionStability", "CheckCellExchange")]
 exec(compile(ast.Module(body=definitions, type_ignores=[]), "model.py", "exec"))
 INCLUDE_FIBRE_NETWORK = True
 ABORT_ON_UNSTABLE_FNODE_MOVE = overrides.get("ABORT_ON_UNSTABLE_FNODE_MOVE", True)
@@ -44,11 +44,16 @@ model.newLayer().addAgentFunction(agent.getFunction("noop"))
 ecm = model.newAgent("ECM")
 ecm.newVariableUInt("diffusion_error", overrides.get("diffusion_error", 0))
 guard = CheckDiffusionStability() if overrides.get("test_diffusion") else CheckFNODEStability()
+cell = model.newAgent("CELL")
+cell.newVariableUInt8("exchange_error", overrides.get("exchange_error", 0))
+if "exchange_error" in overrides:
+    guard = CheckCellExchange()
 model.addStepFunction(guard)
 simulation = pyflamegpu.CUDASimulation(model)
 simulation.SimulationConfig().steps = 2
 simulation.setPopulationData(pyflamegpu.AgentVector(agent, 1))
 simulation.setPopulationData(pyflamegpu.AgentVector(ecm, 1))
+simulation.setPopulationData(pyflamegpu.AgentVector(cell, 1))
 simulation.simulate()
 pickle.dump({"score": 1.}, open(output / "output_data_0.pickle", "wb"))
 '''
@@ -65,6 +70,7 @@ def validate(output):
         ("fnode_abort_flag", "ABORT_ON_UNSTABLE_FNODE_MOVE", True, False, {}),
         ("diffusion_invalid_data", "diffusion_error", 1, 0, {"test_diffusion": True}),
         ("diffusion_cfl", "diffusion_error", 2, 0, {"test_diffusion": True}),
+        ("invalid_exchange", "exchange_error", 3, 0, {}),
     ):
         config = {"parameters": {parameter: {"type": "categorical", "choices": [bad, good]}},
                   "model": {"extra_overrides": fixed, "timeout": 120},
