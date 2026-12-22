@@ -91,7 +91,7 @@ def check_depletion():
 
 
 def check_mixed_exchange():
-    """Compare heterogeneous diffusion with two cells and three different pools."""
+    """Verify the aggregate-only approximation with heterogeneous diffusion."""
     grid = np.indices((4, 3, 3))
     initial = np.stack([0.3 + 0.2 * grid[0], 0.1 + 0.02 * grid[1], 0.0 * grid[0]])
     diffusion = np.stack([0.2 + 0.05 * grid[0], 0.1 + 0.1 * grid[1], 0.0 * grid[0]])
@@ -100,7 +100,7 @@ def check_mixed_exchange():
              unit_cell(k_production=[0, 2, 2], M_sp=[0, 0.6, 0], C_sp=[0, 0.6, 0])]
     field, info = run_gpu(initial, diffusion, [1] * 3, 1, [0.1, 0.1, 1], 1,
                           heterogeneous=True, cells=cells, saturation=[1, 2, 1], de_novo=[0, 0, 1],
-                          early_exit=[True, False, False], check_interval=2)
+                          early_exit=[True, False, False], check_interval=2, correction=False)
     assert info["groups"] == [[0], [1], [2]] and info["actual_substeps"] == [[10, 10, 1]]
     # Independent reference: explicitly debit/credit each cell after every
     # substep. Unit volumes, T=1. The finite source is capped at 0.6/2=0.3.
@@ -125,6 +125,170 @@ def check_mixed_exchange():
                 pool_linf=float(np.max(abs(amounts(info) - pools))),
                 closed_mass_errors=abs(totals[:2] - start[:2]).tolist(),
                 de_novo_mass_gain=float(totals[2] - start[2]))
+
+
+def check_local_limits():
+    """Cascading limits, simultaneous uptake and secretion, and a single main-size substep."""
+    initial = np.zeros((1, 3, 3, 3))
+    initial[(0,) + CENTER] = 0.3
+    results = []
+    for pools, expected in (([0.05, 0.09], 0.44), ([0.05, 0.10], 0.45), ([0.2], 1.3 / 3)):
+        cells = [unit_cell(k_production=[1], k_consumption=[1], M_sp=[m]) for m in pools]
+        for correction in (True, False):
+            field, info = run_gpu(initial, [0], [1] * 3, 1, [1], 1, cells=cells, correction=correction)
+            c = float(field.sum())
+            total = sum(pools)
+            target = expected if correction else (0.3 + total) / (1 + len(pools) + total)
+            np.testing.assert_allclose(c, target, atol=1e-7)
+            np.testing.assert_allclose(amounts(info)[:, 0], np.maximum(
+                0, np.array(pools) - (1 - 2 * c if correction else np.array(pools) * (1 - c) - c)), atol=2e-7)
+            error = abs(float(c + amounts(info).sum() - 0.3 - total))
+            assert error < 2e-7 and np.all(amounts(info) >= 0)
+            results.append(dict(pools=pools, correction=correction, voxel=c, closed_mass_error=error))
+    return results
+
+
+def check_large_cell():
+    """A single cell can exceed the voxel volume and still need a net secretion limit."""
+    initial = np.zeros((1, 3, 3, 3))
+    initial[(0,) + CENTER] = 0.3
+    position = (0.5, 0.5, 0.5)
+    producer = dict(position=position, radius=UNIT_RADIUS, k_production=[1], k_consumption=[1], M_sp=[0.01])
+    consumer = dict(position=position, radius=UNIT_RADIUS, k_consumption=[1])
+    results = []
+    for cells in ([producer], [producer, consumer]):
+        field, info = run_gpu(initial, [0], [0.5] * 3, 1, [1], 1, cells=cells)
+        # A unit cell with a 0.125-volume voxel can deliver at most 0.01.
+        # The second cell, when present, absorbs C_new amount units.
+        target = (0.125 * 0.3 + 0.01) / (0.125 + len(cells) - 1)
+        np.testing.assert_allclose(field.sum(), target, atol=1e-7)
+        np.testing.assert_allclose(amounts(info)[0], [0.], atol=1e-7)
+        error = abs(float(0.125 * field.sum() + amounts(info).sum() - 0.0475))
+        assert error < 1e-7
+        results.append(dict(cells=len(cells), voxel=float(field.sum()), closed_mass_error=error))
+    return results
+
+
+def check_empty_pool_recovery():
+    """A later diffusion front can turn off the shortcut for empty producers."""
+    initial = np.zeros((1, 3, 3, 3))
+    initial[0, 2, 1, 1] = 100
+    pool = dict(position=(0, 1, 1), radius=UNIT_RADIUS, k_production=[1], k_consumption=[1])
+    results = []
+    for count in (1, 2):
+        field, info = run_gpu(initial, [0.1], [1] * 3, 2, [1], 1, cells=[pool] * count)
+        # The first update reaches only the middle plane. The second delivers
+        # one unit to the initially empty voxel and initiates uptake.
+        c = (1 + count) / (1 + 2 * count)
+        np.testing.assert_allclose(field[0, 0, 1, 1], c, atol=2e-7)
+        np.testing.assert_allclose(amounts(info), 2 * c - 1, atol=2e-7)
+        error = abs(float(field.sum() + amounts(info).sum() - 100))
+        assert error < 1e-5
+        results.append(dict(cells=count, uptake=float(amounts(info).sum()), closed_mass_error=error))
+    # A vascular floor of 0.45 keeps release at 0.1 even with a competing
+    # consumer. Using the unconstrained concentration would empty the pool.
+    floors = np.full_like(initial, -1.)
+    floors[0, 0, 1, 1] = 0.45
+    sink = dict(position=pool["position"], radius=UNIT_RADIUS, k_consumption=[2])
+    field, info = run_gpu(np.zeros_like(initial), [0], [1] * 3, 1, [1], 1,
+                          cells=[dict(pool, M_sp=[0.2]), sink], floors=floors)
+    np.testing.assert_allclose([field.sum(), *amounts(info)[:, 0]], [0.45, 0.1, 0.9], atol=2e-7)
+    return results
+
+
+def check_resecretion():
+    """An empty cell acquires 0.2 units, then releases them within the same main interval."""
+    initial = np.zeros((1, 3, 3, 3))
+    initial[(0,) + CENTER] = 1.4
+    cells = [unit_cell(k_production=[1], k_consumption=[1]), unit_cell(k_consumption=[1])]
+    trajectory = []
+    for n, target in enumerate(((0.6, 0.2, 0.6), (0.4, 0., 1.), (0.2, 0., 1.2)), 1):
+        field, info = run_gpu(initial, [0], [1] * 3, n, [1], 1, cells=cells)
+        row = [float(field.sum()), *amounts(info)[:, 0].tolist()]
+        np.testing.assert_allclose(row, target, atol=1e-7)
+        trajectory.append(row)
+    return dict(voxel_producer_consumer=trajectory, max_closed_mass_error=max(abs(sum(r) - 1.4) for r in trajectory))
+
+
+def check_finite_stopping():
+    """A repeated field can conceal depletion. A stable supplied field can skip time."""
+    initial = np.zeros((1, 3, 3, 3))
+    initial[(0,) + CENTER] = 0.5
+    cells = [unit_cell(k_production=[1], M_sp=[0.75]), unit_cell(k_consumption=[1])]
+    field, info = run_gpu(initial, [0], [1] * 3, 3, [1], 1, cells=cells, early_exit=[True], check_interval=1)
+    # C = 0.5 after the first substep, then 0.375 and 0.1875 as the source runs out.
+    assert info["actual_substeps"] == [[3]] and not any(info["roundoff_stops"])
+    np.testing.assert_allclose([field.sum(), *amounts(info)[:, 0]], [0.1875, 0, 1.0625], atol=2e-7)
+    supplied = np.full((3, 3, 3, 3), 0.25)
+    fixed = [[-1, 0.25, -1, -1, -1, -1]] * 3
+    cell = dict(position=(0, 1, 1), radius=UNIT_RADIUS, M_sp=[3, 1.25, 3],
+                k_production=[1] * 3, k_consumption=[1] * 3)
+    # Each pool secretes 0.5 units/s under the prescribed concentration.
+    # The first and last clocks can stop with different tails. The middle
+    # clock must reach depletion and execute one substep with zero release.
+    counts = []
+    for stop in (False, True):
+        result, meta = run_gpu(supplied, [0] * 3, [1] * 3, 4, [1, 0.5, 0.25], 1, cells=[cell],
+                               fixed=fixed, early_exit=[stop] * 3, check_interval=1)
+        np.testing.assert_array_equal(result, supplied)
+        np.testing.assert_allclose(amounts(meta), [[1, 0, 1]], atol=5e-7)
+        counts.append(meta["actual_substeps"][0])
+    assert counts[0] == [4, 8, 16] and counts[1][0::2] == [1, 1] and 6 <= counts[1][1] <= 7, counts
+    return dict(closed_executed=info["actual_substeps"], supplied_full_and_early=counts)
+
+
+def check_local_reference():
+    """Independent bisection of the signed mass balance with heterogeneous, moving concentrations."""
+    rng = np.random.default_rng(374)
+    spacing = [1., 1., 2.]
+    volume = math.prod(spacing)
+    grid = (4, 3, 3)
+    initial = rng.uniform(0.01, 1.1, size=(3, *grid))
+    diffusion = rng.uniform(0.05, 0.18, size=initial.shape)
+    saturation = np.array([1.2, 1.0, 0.9])
+    n = 48
+    positions = np.array([(j % 4, (j // 4) % 2, 1) for j in range(n)])
+    volumes = rng.uniform(0.05, 0.8, size=n)
+    p = rng.uniform(0., 2., size=(n, 3))
+    u = rng.uniform(0., 1., size=(n, 3))
+    p[::5, 1] = 0
+    m = rng.uniform(0., 0.3, size=(n, 3))
+    m[::3, 0] = 0
+    cells = [dict(position=positions[k] * spacing, radius=UNIT_RADIUS * volumes[k]**(1 / 3),
+                  k_production=p[k], k_consumption=u[k], M_sp=m[k]) for k in range(n)]
+    start = volume * initial.sum(axis=(1, 2, 3)) + m.sum(axis=0)
+    clocks = np.array([1, 4, 8])
+    field, info = run_gpu(initial, diffusion, spacing, 1, list(1 / clocks), 3, cells=cells,
+                          heterogeneous=True, saturation=saturation, early_exit=[False] * 3)
+    ref = initial.copy()
+    for s, count in enumerate(clocks):
+        h = 1 / count
+        for _ in range(3 * count):
+            ref[s:s+1] = reference_step(ref[s:s+1], diffusion[s:s+1], spacing, h, [0])
+            for xyz in np.unique(positions, axis=0):
+                group = np.all(positions == xyz, axis=1)
+                site = (s, *xyz)
+                before = ref[site]
+                def release(c):
+                    return np.minimum(m[group, s], h * volumes[group] * (
+                        p[group, s] * (saturation[s] - c) - u[group, s] * c))
+                lo, hi = 0., before + m[group, s].sum() / volume
+                for _ in range(55):
+                    mid = (lo + hi) / 2
+                    if volume * (mid - before) > release(mid).sum():
+                        hi = mid
+                    else:
+                        lo = mid
+                ref[site] = (lo + hi) / 2
+                m[group, s] -= release(ref[site])
+    observed = amounts(info)
+    np.testing.assert_allclose(field, ref, atol=2e-6, rtol=0)
+    np.testing.assert_allclose(observed, m, atol=2e-6, rtol=0)
+    assert field.min() >= 0 and observed.min() >= 0
+    residual = abs(volume * field.sum(axis=(1, 2, 3)) + observed.sum(axis=0) - start)
+    assert max(residual / start) < 1e-6
+    return dict(field_linf=float(np.max(abs(field - ref))), pool_linf=float(np.max(abs(observed - m))),
+                closed_mass_errors=residual.tolist(), relative_mass_errors=(residual / start).tolist())
 
 
 def check_supplied_voxels():
@@ -273,6 +437,7 @@ def check_guards():
     initial = np.ones((1, 3, 3, 3))
     errors = {}
     for name, options, expected in (
+        ("capacity", dict(cells=[unit_cell(k_production=[1])] * 2, capacity=1), "CELL_EXCHANGE_CAPACITY"),
         ("bad_rate", dict(cells=[unit_cell(k_consumption=[-1])]), "Invalid aggregated CELL"),
         ("bad_radius", dict(cells=[unit_cell() | {"radius": 0.0}]), "Invalid aggregated CELL"),
         ("bad_reaction", dict(cells=[unit_cell(k_reaction=[2], M_sp=[1])]), "Invalid aggregated CELL"),
@@ -359,7 +524,9 @@ def main():
         parser.error("--repeats must be positive")
     import pyflamegpu
     results = dict(python=platform.python_version(), pyflamegpu=pyflamegpu.VERSION_FULL)
-    for test in (check_crowding, check_automatic_clocks, check_depletion, check_mixed_exchange, check_supplied_voxels,
+    for test in (check_crowding, check_automatic_clocks, check_depletion, check_mixed_exchange,
+                 check_local_limits, check_large_cell, check_empty_pool_recovery, check_resecretion, check_finite_stopping,
+                 check_local_reference, check_supplied_voxels,
                  check_supply_release, check_exchange_balance, check_held_gradient, check_many_species,
                  check_stopping, check_guards):
         results[test.__name__] = test()

@@ -24,17 +24,15 @@ from helper_module import plan_diffusion, validate_diffusion_parameters
 
 def build_test_engine(model, ns):
     """Run the production scheduler with the test grid's array extents."""
-    import pyflamegpu
     from multiscale_diffusion import DiffusionEngine
 
     # Tests use small independent grids/species counts. Only this test adapter
     # substitutes literal dimensions in memory; production uses ordinary files
     # synchronized by check_hard_coded_values.py.
-    def test_rtc_file(agent, name, filename):
-        code = specialize_test_source(filename, ns["N_SPECIES"], ns["ECM_POPULATION_SIZE"])
-        return agent.newRTCFunction(name, code)
+    def test_source(filename):
+        return specialize_test_source(filename, ns["N_SPECIES"], ns["ECM_POPULATION_SIZE"])
 
-    with patch.object(pyflamegpu.AgentDescription, "newRTCFunctionFile", test_rtc_file):
+    with patch("multiscale_diffusion._read_kernel", test_source):
         return DiffusionEngine(model, ns)
 
 
@@ -105,12 +103,68 @@ def reference_step(field, coefficients, spacing, dt, decay):
     return (field + change) * np.exp(-np.asarray(decay)[:, None, None, None] * dt)
 
 
+def build_transport_model(ns, spacing):
+    """Build the production transport layers' agents and inputs on a static test grid."""
+    import pyflamegpu as fg
+
+    size = ns["N_SPECIES"]
+    dims = ns["ECM_AGENTS_PER_DIR"]
+    count = ns["ECM_POPULATION_SIZE"]
+    boundaries = [value for n, h in zip(dims, spacing) for value in ((n - 1) * h, 0.0)]
+    model = fg.ModelDescription("diffusion_validation")
+    env = model.Environment()
+    env.newPropertyArrayFloat("ECM_DEGRADATION_RATE_MULTI", ns["ECM_DEGRADATION_RATE_MULTI"])
+    env.newPropertyUInt("HETEROGENEOUS_DIFFUSION", ns["HETEROGENEOUS_DIFFUSION"])
+    env.newPropertyArrayFloat("DIFFUSION_COEFF_MULTI", ns["DIFFUSION_COEFF_MULTI"])
+    env.newPropertyArrayUInt("ECM_AGENTS_PER_DIR", dims)
+    env.newPropertyArrayFloat("COORDS_BOUNDARIES", boundaries)
+    env.newPropertyFloat("ECM_BOUNDARY_INTERACTION_RADIUS", min(spacing) * 0.01)
+    env.newMacroPropertyFloat("C_SP_MACRO", size, count)
+    agent = model.newAgent("ECM")
+    agent.newVariableInt("grid_lin_id")
+    for name in ("x", "y", "z"):
+        agent.newVariableFloat(name)
+    for name in ("grid_i", "grid_j", "grid_k"):
+        agent.newVariableUInt8(name)
+    agent.newVariableArrayFloat("C_sp", size)
+    agent.newVariableArrayFloat("D_sp", size)
+    cell = None
+    if ns["INCLUDE_CELLS"]:
+        env.newPropertyArrayUInt("DE_NOVO_PRODUCTION", ns["DE_NOVO_PRODUCTION"])
+        env.newPropertyFloat("ECM_VOXEL_VOLUME", ns["ECM_VOXEL_VOLUME"])
+        cell = model.newAgent("CELL")
+        for name in ("x", "y", "z", "radius"):
+            cell.newVariableFloat(name)
+        cell.newVariableInt("dead")
+        cell.newVariableInt("id")
+        for name in ("k_consumption", "k_production", "k_reaction", "C_sp", "M_sp"):
+            cell.newVariableArrayFloat(name, size)
+        env.newPropertyFloat("TIME_STEP", ns["TIME_STEP"])
+        agent.newVariableInt("id")
+        agent.newVariableArrayFloat("C_sp_sat", size)
+        for name in ("vx", "vy", "vz", "k_elast"):
+            agent.newVariableFloat(name)
+        message = model.newMessageArray3D("ecm_grid_location_message")
+        message.setDimensions(*dims)
+        message.newVariableInt("grid_lin_id")
+        for name in ("grid_i", "grid_j", "grid_k"):
+            message.newVariableUInt8(name)
+        for name in ("x", "y", "z", "vx", "vy", "vz", "k_elast"):
+            message.newVariableFloat(name)
+        message.newVariableArrayFloat("C_sp_sat", size)
+        agent.newRTCFunction("ecm_grid_location_data", specialize_test_source(
+            "ecm_grid_location_data.cpp", size, count)).setMessageOutput("ecm_grid_location_message")
+    engine = build_test_engine(model, ns)
+    return model, agent, cell, engine
+
+
 def run_gpu(initial, coefficients, spacing, interval, requested, steps, *,
             decay=None, fixed=None, initial_boundary=None, floors=None,
             heterogeneous=False, actual_spacing=None, exchange=None,
             minimum_spacing=None, save_data_to_file=False, output_dir=None,
             fnode_positions=None, fnode_search_radius=1.0, fnode_average_density=1,
             cells=None, saturation=None, de_novo=None, early_exit=None,
+            correction=True, capacity=None,
             check_interval=100, rel_tol=1e-5, abs_tol=1e-8):
     """Run real FLAMEGPU messages, submodels, boundary preparation and commit."""
     import pyflamegpu as fg
@@ -135,7 +189,6 @@ def run_gpu(initial, coefficients, spacing, interval, requested, steps, *,
         raise ValueError("Use either real CELL exchange or a prescribed test, never both")
     saturation = list(saturation) if saturation is not None else [1.0] * size
     de_novo = list(de_novo) if de_novo is not None else [0] * size
-    boundaries = [value for n, h in zip(dims, xyz_spacing) for value in ((n - 1) * h, 0.0)]
     ns = dict(N_SPECIES=size, ECM_POPULATION_SIZE=count, ECM_AGENTS_PER_DIR=dims,
               TIME_STEP=interval, TIME_STEP_DIFFUSION=requested, DIFFUSION_CFL_SAFETY=0.9,
               DIFFUSION_MAX_SUBSTEPS=1000000, ECM_DEGRADATION_RATE_MULTI=decay,
@@ -147,7 +200,11 @@ def run_gpu(initial, coefficients, spacing, interval, requested, steps, *,
               DIFFUSION_EARLY_EXIT=early_exit, DIFFUSION_CHECK_INTERVAL=check_interval,
               DIFFUSION_REL_TOL=rel_tol, DIFFUSION_ABS_TOL=abs_tol,
               DE_NOVO_PRODUCTION=de_novo, ECM_VOXEL_VOLUME=math.prod(xyz_spacing),
-              INIT_CELL_CONSUMPTION_RATES=[0.0] * size, INIT_CELL_PRODUCTION_RATES=[0.0] * size,
+              CELL_EXCHANGE_CORRECTION=correction, CELL_EXCHANGE_CAPACITY=capacity,
+              MAX_EXPECTED_N_CELLS=len(cells) if coupled else 0,
+              INIT_CELL_CONSUMPTION_RATES=[0.0] * size,
+              INIT_CELL_PRODUCTION_RATES=[max((c["k_production"][i] for c in cells if "k_production" in c),
+                                              default=0.0) if coupled else 0.0 for i in range(size)],
               INIT_CELL_REACTION_RATES=[0.0] * size,
               BOUNDARY_CONC_INIT_MULTI=initial_boundary, BOUNDARY_CONC_FIXED_MULTI=fixed,
               SAVE_DATA_TO_FILE=save_data_to_file, SAVE_EVERY_N_STEPS=1)
@@ -157,49 +214,8 @@ def run_gpu(initial, coefficients, spacing, interval, requested, steps, *,
     output_dir = Path(output_dir) if output_dir is not None else None
     if save_data_to_file and output_dir is None:
         raise ValueError("SAVE_DATA_TO_FILE requires an output directory")
-    model = fg.ModelDescription("diffusion_validation")
+    model, agent, cell, engine = build_transport_model(ns, xyz_spacing)
     env = model.Environment()
-    env.newPropertyArrayFloat("ECM_DEGRADATION_RATE_MULTI", decay)
-    env.newPropertyUInt("HETEROGENEOUS_DIFFUSION", heterogeneous)
-    env.newPropertyArrayFloat("DIFFUSION_COEFF_MULTI", base_d)
-    env.newPropertyArrayUInt("ECM_AGENTS_PER_DIR", dims)
-    env.newPropertyArrayFloat("COORDS_BOUNDARIES", boundaries)
-    env.newPropertyFloat("ECM_BOUNDARY_INTERACTION_RADIUS", min(xyz_spacing) * 0.01)
-    env.newMacroPropertyFloat("C_SP_MACRO", size, count)
-    agent = model.newAgent("ECM")
-    agent.newVariableInt("grid_lin_id")
-    for name in ("x", "y", "z"):
-        agent.newVariableFloat(name)
-    for name in ("grid_i", "grid_j", "grid_k"):
-        agent.newVariableUInt8(name)
-    agent.newVariableArrayFloat("C_sp", size)
-    agent.newVariableArrayFloat("D_sp", size)
-    if coupled:
-        env.newPropertyArrayUInt("DE_NOVO_PRODUCTION", de_novo)
-        env.newPropertyFloat("ECM_VOXEL_VOLUME", ns["ECM_VOXEL_VOLUME"])
-        cell = model.newAgent("CELL")
-        for name in ("x", "y", "z", "radius"):
-            cell.newVariableFloat(name)
-        cell.newVariableInt("dead")
-        cell.newVariableInt("id")
-        for name in ("k_consumption", "k_production", "k_reaction", "C_sp", "M_sp"):
-            cell.newVariableArrayFloat(name, size)
-        env.newPropertyFloat("TIME_STEP", interval)
-        agent.newVariableInt("id")
-        agent.newVariableArrayFloat("C_sp_sat", size)
-        for name in ("vx", "vy", "vz", "k_elast"):
-            agent.newVariableFloat(name)
-        message = model.newMessageArray3D("ecm_grid_location_message")
-        message.setDimensions(*dims)
-        message.newVariableInt("grid_lin_id")
-        for name in ("grid_i", "grid_j", "grid_k"):
-            message.newVariableUInt8(name)
-        for name in ("x", "y", "z", "vx", "vy", "vz", "k_elast"):
-            message.newVariableFloat(name)
-        message.newVariableArrayFloat("C_sp_sat", size)
-        agent.newRTCFunction("ecm_grid_location_data", specialize_test_source(
-            "ecm_grid_location_data.cpp", size, count)).setMessageOutput("ecm_grid_location_message")
-    engine = build_test_engine(model, ns)
 
     if fnode_positions is not None:
         assert heterogeneous

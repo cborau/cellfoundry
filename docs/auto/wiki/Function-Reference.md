@@ -923,6 +923,7 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
   - CELL `exchange_voxel`, `exchange_source[i] = a` [amount/s] and `exchange_loss[i] = b` [volume/s]
   - CELL radius, starting amount `M_sp[i]` and reaction rate `k_reaction[i]` [1/s]
   - Main step duration `TIME_STEP` [s] and secretion policy `DE_NOVO_PRODUCTION[i]`
+  - Tracked pools use `EXCHANGE_STOCK` [amount] and `EXCHANGE_TAIL` [s] for time held at the final field.
 - ⬆️ **Outputs:**
   - CELL `M_sp[i]` is the final intracellular amount and `C_sp[i] = M_sp[i] / cell volume`.
   - CELL `exchange_error` flags an invalid transfer (3) or reaction result (4).
@@ -938,7 +939,7 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
 **Type:** `agent`  
 **Source:** [Open multiscale_cell_exchange.cpp](https://github.com/cborau/cellfoundry/blob/master/multiscale_cell_exchange.cpp)
 
-- 🔸 **Purpose:** Once per main step, assign each live CELL to a voxel and describe its net secretion as `a - b*C`. All cells in that voxel contribute to one exchange equation that the ECM agent solves at every diffusion substep.
+- 🔸 **Purpose:** Once per main step, assign each live CELL to a voxel and describe its net secretion as `a - b*C`. The voxel solves one equation per species and substep, combining the aggregate rates and any finite pools at risk.
 - ⬇️ **Inputs:**
   - CELL position, radius, dead flag and intracellular amount `M_sp[i]` for species i
   - CELL rate constants `k_production[i]`, `k_consumption[i]` and `k_reaction[i]` [1/s]
@@ -948,13 +949,15 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
   - CELL `exchange_voxel`, `exchange_source[i] = a` [amount/s] and `exchange_loss[i] = b` [volume/s]
   - Voxel `C_SP_MACRO[i][voxel] = A = sum(a) / ECM_VOXEL_VOLUME` [concentration/s]
   - Voxel `C_SP_LOSS_MACRO[i][voxel] = B = sum(b) / ECM_VOXEL_VOLUME` [1/s]
-  - CELL `exchange_error` flags invalid geometry, amounts or rates before diffusion starts.
+  - With correction enabled, `exchange_first` identifies this cell's contiguous records in species order.
+  - `EXCHANGE_HEAD` and `EXCHANGE_NEXT` link the records at each voxel. Slot zero ends a list.
+  - CELL `exchange_error` flags invalid inputs or insufficient capacity before diffusion starts.
 - 📝 **Notes:**
   - For cell volume V, effective production rate p, uptake rate u and target S, `a = V*p*S` and `b = V*(p + u)`.
-  - The voxel evaluates `A - B*C` using the evolving `ECM.C_sp[i]` at each substep without revisiting the cells.
+  - The sums A and B exclude individually tracked pools. Each contribution enters the voxel equation once.
   - Preparation clears the shared sums. Reusing `C_SP_MACRO` for A saves one float per species per voxel.
   - After all species finish, `multiscale_ecm_diffusion_commit` copies the final concentrations into `C_SP_MACRO`.
-  - `multiscale_cell_account` uses each cell's own a and b to update its intracellular amount.
+  - `multiscale_cell_account` reads each tracked pool directly and integrates other rates from mean exposure.
 - - -
 
 ## 📄 multiscale_ecm_diffusion_commit.cpp
@@ -1024,16 +1027,18 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
   - DIFFUSION_ACTIVE_SPECIES, TIME_STEP_DIFFUSION and ECM_AGENTS_PER_DIR
   - HETEROGENEOUS_DIFFUSION, DIFFUSION_COEFF_MULTI, ECM_DEGRADATION_RATE_MULTI
   - DIFFUSION_CFL_SAFETY
-  - Optional aggregate source in C_SP_MACRO and linear loss in C_SP_LOSS_MACRO
+  - Aggregate source in C_SP_MACRO, linear loss in C_SP_LOSS_MACRO and optional finite pool records
   - Planned substeps, residual check interval and tolerances
 - ⬆️ **Outputs:**
   - Updated agent C_sp for the active species only
   - diffusion_error: 0 = valid, 1 = invalid data, 2 = unsafe fixed timestep
-  - Optional EXCHANGE_OFFSET for cell accounting and flags for early exit
+  - EXCHANGE_OFFSET for aggregate accounting, remaining tracked amounts and flags for early exit
 - 📝 **Notes:**
   - A submodel advances all species on the same clock. Missing grid neighbors have
   - zero flux. Symmetric pair coefficients conserve equal-reference-volume
   - mass in the absence of exchange, degradation and imposed concentrations.
+  - For finite pools the node limits each cell's net transfer before publishing
+  - the new field. All local trials use the same post-diffusion concentration.
 - - -
 
 ## 📄 multiscale_ecm_velocity_output.cpp

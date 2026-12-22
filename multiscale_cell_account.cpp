@@ -12,6 +12,7 @@
  *   - CELL `exchange_voxel`, `exchange_source[i] = a` [amount/s] and `exchange_loss[i] = b` [volume/s]
  *   - CELL radius, starting amount `M_sp[i]` and reaction rate `k_reaction[i]` [1/s]
  *   - Main step duration `TIME_STEP` [s] and secretion policy `DE_NOVO_PRODUCTION[i]`
+ *   - Tracked pools use `EXCHANGE_STOCK` [amount] and `EXCHANGE_TAIL` [s] for time held at the final field.
  *
  * Outputs:
  *   - CELL `M_sp[i]` is the final intracellular amount and `C_sp[i] = M_sp[i] / cell volume`.
@@ -36,31 +37,50 @@ FLAMEGPU_AGENT_FUNCTION(multiscale_cell_account, flamegpu::MessageNone, flamegpu
   // The field already includes this cell's exchange. Only the cell is updated here.
   auto final_c = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("C_SP_MACRO");
   auto offset = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("EXCHANGE_OFFSET");
+#if CELL_EXCHANGE_CAPACITY > 0
+  uint32_t slot = FLAMEGPU->getVariable<uint32_t>("exchange_first");
+  auto stock = FLAMEGPU->environment.getMacroProperty<double, CELL_EXCHANGE_CAPACITY + 1>("EXCHANGE_STOCK");
+  auto held = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES + 1>("EXCHANGE_TAIL");
+#endif
   float amount[N_SPECIES] = {};
   for (int i = 0; i < N_SPECIES; i++) {
     const float previous = FLAMEGPU->getVariable<float, N_SPECIES>("M_sp", i);
     const float a = FLAMEGPU->getVariable<float, N_SPECIES>("exchange_source", i);
     const float b = FLAMEGPU->getVariable<float, N_SPECIES>("exchange_loss", i);
     const unsigned int de_novo = FLAMEGPU->environment.getProperty<unsigned int>("DE_NOVO_PRODUCTION", i);
-    // Backward Euler uses the concentration at the end of each substep.
-    // For N planned substeps and j executed, the last value C_j is held
-    // for the remaining N-j substeps. With one substep the offset is zero.
-    //   mean = (C_1 + ... + C_j + (N-j)*C_j) / N = C_j + offset
-    const float mean = (float)final_c[i][voxel] + (float)offset[i][voxel];
+#if CELL_EXCHANGE_CAPACITY > 0
+    // The same M < T*a test reserved consecutive slots in species order.
+    // The voxel has already applied all executed substeps to these pools.
+    // Only the time skipped after convergence remains to be accounted for.
+    if (!de_novo && previous < (double)dt * a) {
+      const double remaining = stock[slot];
+      ++slot;
+      const double rate = (double)a - (double)b * (float)final_c[i][voxel];
+      const double debit = (double)(float)held[i] * rate;
+      amount[i] = (float)(remaining - fmin(remaining, debit));
+    } else
+#endif
+    {
+      // Backward Euler uses the concentration at the end of each substep.
+      // For N planned substeps and j executed, the last value C_j is held
+      // for the remaining N-j substeps. With one substep the offset is zero.
+      //   mean = (C_1 + ... + C_j + (N-j)*C_j) / N = C_j + offset
+      const float mean = (float)final_c[i][voxel] + (float)offset[i][voxel];
 
-    // The cell's net uptake rate b*C - a has the opposite sign to its net
-    // secretion rate. For a finite pool, delta < 0 debits the cell. De novo
-    // secretion leaves the pool intact. Positive delta credits either type.
-    // In the multiscale_cell_exchange example, a = 1, b = 2 and mean = 0.4.
-    // Over 1 s the cell loses 0.2 units from its finite pool. The voxel gains
-    // 2 * (0.4 - 0.3) = 0.2 units.
-    const float delta = dt * (b * mean - a);
-    amount[i] = previous + (de_novo && delta < 0.0f ? 0.0f : delta);
-    if (!isfinite(delta) || amount[i] < -1.0e-6f * previous) {
-      FLAMEGPU->setVariable<uint8_t>("exchange_error", 3);
-      return flamegpu::ALIVE;
+      // The cell's net uptake rate b*C - a has the opposite sign to its net
+      // secretion rate. For a finite pool, delta < 0 debits the cell. De novo
+      // secretion leaves the pool intact. Positive delta credits either type.
+      // In the multiscale_cell_exchange example, a = 1, b = 2 and mean = 0.4.
+      // Over 1 s the cell loses 0.2 units from its finite pool. The voxel gains
+      // 2 * (0.4 - 0.3) = 0.2 units.
+      const float delta = dt * (b * mean - a);
+      amount[i] = previous + (de_novo && delta < 0.0f ? 0.0f : delta);
+      if (!isfinite(delta) || amount[i] < -1.0e-6f * previous) {
+        FLAMEGPU->setVariable<uint8_t>("exchange_error", 3);
+        return flamegpu::ALIVE;
+      }
+      amount[i] = fmaxf(amount[i], 0.0f); // Roundoff at finite-pool exhaustion.
     }
-    amount[i] = fmaxf(amount[i], 0.0f); // Roundoff at finite-pool exhaustion.
 
     // ========== BEGIN USER-DEFINED INTRACELLULAR REACTIONS ==========
     // Replace these equations with the biology of your model. Work in amounts

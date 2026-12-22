@@ -6,7 +6,8 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from helper_module import expected_min_diffusion_spacing, plan_diffusion, substep_count, validate_diffusion_parameters
+from helper_module import (exchange_capacity, expected_min_diffusion_spacing, plan_diffusion,
+                           substep_count, validate_diffusion_parameters)
 from tools.validate_multiscale_diffusion import validate
 
 
@@ -65,15 +66,29 @@ class DiffusionClockTests(unittest.TestCase):
 
     def test_aggregated_exchange_validates_its_physical_inputs(self):
         config = self.diffusion_config(INCLUDE_CELLS=True,
+                                       CELL_EXCHANGE_CORRECTION=True, CELL_EXCHANGE_CAPACITY=None,
+                                       MAX_EXPECTED_N_CELLS=10,
                                        ECM_VOXEL_VOLUME=1.0, DE_NOVO_PRODUCTION=[0],
                                        INIT_CELL_CONSUMPTION_RATES=[1.0], INIT_CELL_PRODUCTION_RATES=[0.0],
                                        INIT_CELL_REACTION_RATES=[0.0])
         validate_diffusion_parameters(config)
         for key, value in (("ECM_VOXEL_VOLUME", 0), ("DE_NOVO_PRODUCTION", [2]),
+                           ("CELL_EXCHANGE_CORRECTION", "False"), ("CELL_EXCHANGE_CORRECTION", 1),
+                           ("CELL_EXCHANGE_CAPACITY", 0), ("CELL_EXCHANGE_CAPACITY", True),
+                           ("CELL_EXCHANGE_CAPACITY", 1.5), ("CELL_EXCHANGE_CAPACITY", 2**32),
                            ("INIT_CELL_CONSUMPTION_RATES", [-1.0]),
                            ("INIT_CELL_PRODUCTION_RATES", [math.nan]), ("INIT_CELL_REACTION_RATES", [])):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 validate_diffusion_parameters({**config, key: value})
+
+    def test_reserve_only_finite_producing_species(self):
+        config = dict(CELL_EXCHANGE_CORRECTION=True, CELL_EXCHANGE_CAPACITY=None,
+                      INIT_CELL_PRODUCTION_RATES=[1, 0, 3, 5], DE_NOVO_PRODUCTION=[0, 0, 1, 0],
+                      MAX_EXPECTED_N_CELLS=100)
+        self.assertEqual(exchange_capacity(config), 200)
+        self.assertEqual(exchange_capacity(dict(config, DE_NOVO_PRODUCTION=[1] * 4)), 0)
+        self.assertEqual(exchange_capacity(dict(config, CELL_EXCHANGE_CAPACITY=12)), 12)
+        self.assertEqual(exchange_capacity(dict(config, CELL_EXCHANGE_CORRECTION=False)), 0)
 
     def test_anisotropic_cfl_is_sum_of_all_axes(self):
         group, = plan_diffusion(1.0, [1.0], [2], [1, 2, 4])

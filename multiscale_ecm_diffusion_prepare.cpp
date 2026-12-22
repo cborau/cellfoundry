@@ -57,6 +57,12 @@ FLAMEGPU_AGENT_FUNCTION(multiscale_ecm_diffusion_prepare, flamegpu::MessageNone,
   if (FLAMEGPU->environment.getProperty<unsigned int>("INCLUDE_CELLS")) {
     // One owner per voxel. Reset before, never during, the CELL scatter.
     const int voxel = FLAMEGPU->getVariable<int>("grid_lin_id");
+#if CELL_EXCHANGE_CAPACITY > 0
+    // Discard the previous lists. CELL agents overwrite only the slots they reserve.
+    auto head = FLAMEGPU->environment.getMacroProperty<uint32_t, ECM_POPULATION_SIZE>("EXCHANGE_HEAD");
+    head[voxel].exchange(0u);
+    if (voxel == 0) FLAMEGPU->environment.getMacroProperty<uint32_t>("EXCHANGE_COUNT").exchange(0u);
+#endif
     auto source = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("C_SP_MACRO");
     auto loss = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("C_SP_LOSS_MACRO");
     auto offset = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("EXCHANGE_OFFSET");

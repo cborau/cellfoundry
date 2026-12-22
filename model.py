@@ -359,8 +359,30 @@ INIT_ECM_SAT_CONCENTRATION_VALS = [0.0, 0.0, 0.0]  # initial saturation concentr
 INIT_CELL_CONSUMPTION_RATES = [0.0, 0.0, 0.0]  # uptake rate constants [1/s] by species
 INIT_CELL_PRODUCTION_RATES = [0.0, 0.0, 0.0]  # production rate constants [1/s] by species
 # [0, 1, 0] allows de novo secretion of species 1 without debiting its intracellular pool.
-# For species 0 and 2 the available amount at the start of the main step limits secretion.
+# Species 0 and 2 exchange material with their finite intracellular pools.
 DE_NOVO_PRODUCTION = [0, 0, 0]
+# True keeps each cell's production and consumption rates [1/s]. At every diffusion
+# substep the voxel limits net secretion to the amount the cell has available.
+# Uptake is available for secretion from the next substep. Only finite pools that
+# could run out need individual tracking. Cost grows with their number, crowding
+# in each voxel and the number of diffusion substeps.
+# False uses aggregate rates alone. For a finite pool M, cell volume V, saturation
+# S > 0 and T = TIME_STEP [s], production is capped at M/(V*S*T) for all of T.
+# This protects mass balance but can underestimate secretion or reverse net flux.
+# Example with unit volumes, S = 1, T = 1 s, one substep, M = 0.2, voxel C = 0.3
+# and both rates 1/s. True releases 0.13333 units. False absorbs 0.07273 units.
+# Both settings leave uptake-only cells and de novo production unrestricted.
+CELL_EXCHANGE_CORRECTION = True
+# Number of cell-species pairs that can require correction in one main step.
+# None reserves MAX_EXPECTED_N_CELLS entries per finite species with a positive
+# initial production rate. For example, 100000 cells producing two such species
+# need at most 200000 entries. Set 50000 to reserve 50000 shared entries if at
+# most that many pairs can run low at once. Exceeding capacity stops the run.
+# The list uses 24 bytes per reserved pair and one 4-byte head per voxel. There
+# is no per-voxel quota. A single candidate for a species is solved directly
+# even when the cell is larger than its voxel. Only shared limits can require
+# iteration. CELL_EXCHANGE_CORRECTION = False omits these buffers entirely.
+CELL_EXCHANGE_CAPACITY = None
 # Intracellular reactions run once per main step after exchange. With [0.1, 0.2, 0.0] 1/s,
 # a 1 s step and unit cell-type multiplier, species 0 loses 10% of its amount and species 1
 # gains 20% of the remaining amount of species 0. Higher indices have no intracellular reaction.

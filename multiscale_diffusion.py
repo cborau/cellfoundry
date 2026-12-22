@@ -26,26 +26,44 @@ Data flow during one main step
    the submodels run.
 2. Collect CELL rates once. For each species, multiscale_cell_exchange gives
    each live cell a net secretion rate a - b*C at extracellular concentration C.
-   Dividing the voxel sums of a and b by its reference volume gives A and B.
-   These coefficients stay fixed while the net exchange rate A - B*C varies
-   with C. The term B includes both uptake and the decrease in secretion as C rises.
+   The voxel sums a and b over untracked cells and divides by its reference
+   volume to obtain A and B. B includes uptake and the fall in secretion as C
+   rises. A tracked cell has its own a, b and available amount in a voxel list.
 3. Advance each group. Each substep publishes the previous ECM field, then
    applies diffusion, decay and the combined exchange of all cells in a voxel.
-   For h = T/N, the exchange update is (C_after_decay + h*A) / (1 + h*B).
-   Vascular floors and prescribed faces are reapplied. On early exit the last
-   field is held for the remaining time. No CELL functions run in this loop.
-4. Publish the final field for all species. multiscale_cell_account integrates
-   each cell's own exchange over T and applies its intracellular reactions once.
+   With h = T/N the aggregate update is (C_after_decay + h*A) / (1 + h*B).
+   Each ECM node also solves for the net transfers from its own tracked cells
+   before the next field is published. Vascular floors and prescribed faces
+   constrain the solution. No CELL functions run in this loop.
+4. Publish the final field for all species. multiscale_cell_account reads
+   tracked amounts, integrates the other rates using mean exposure and adds
+   any exchange during a held tail. Apply intracellular reactions once.
    Customize those equations in the marked block in multiscale_cell_account.cpp.
+
+Finite intracellular pools
+--------------------------
+CELL_EXCHANGE_CORRECTION = True keeps the original kinetic coefficients.
+Since C is nonnegative, the maximum release over T is T*a. Only finite
+pools starting below that bound need tracking. At each substep, the voxel
+limits net release to min(M, h*(a - b*C)). Uptake replenishes M immediately.
+One candidate per species has a direct solution. Several can require local
+iterations, each fixing at least one more cell's release at its stock.
+An early exit requires enough stock to maintain the projected release over
+the remaining time. EXCHANGE_TAIL stores this duration in seconds by species.
+
+CELL_EXCHANGE_CORRECTION = False uses only aggregates. The production rate
+of each finite producer is bounded so that T*a cannot exceed its initial
+amount, even at C = 0. Simultaneous uptake can make this bound too strict.
+See model.py for a numerical example and the shared list capacity setting.
 
 When C_SP_MACRO contains a concentration
 ---------------------------------------
-The shared arrays are indexed by [species][grid_lin_id]. ECM.C_sp holds the
+The three voxel arrays use [species][grid_lin_id]. ECM.C_sp holds the
 evolving concentration throughout. With cells enabled, C_SP_MACRO has two uses.
 
     Before L5_Diffusion_Prepare   Published concentration (initial or latest)
     L5_Diffusion_Prepare          Zero, ready to accumulate sources
-    L5_Exchange_Rates and groups  A = sum(a) / voxel volume [concentration/s]
+    L5_Exchange_Rates and groups  A for untracked cells [concentration/s]
     After L5_Diffusion_Commit     Final concentration copied from ECM.C_sp
 
 This reuse saves one float32 array of size N_SPECIES * ECM_POPULATION_SIZE.
@@ -61,10 +79,15 @@ or the substep message. See docs/auto/wiki/Tutorial-Multiscale-Diffusion.md.
 """
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import pyflamegpu
 
-from helper_module import DiffusionGroup, reject_trial
+from helper_module import DiffusionGroup, exchange_capacity, reject_trial
+
+
+def _read_kernel(filename):
+    return Path(__file__).with_name(filename).read_text(encoding="utf-8")
 
 
 class CheckDiffusionStability(pyflamegpu.HostFunction):
@@ -133,7 +156,8 @@ class CheckCellExchange(pyflamegpu.HostFunction):
             reasons = {1: "check radius, position and voxel geometry",
                        2: "check rates, saturation and intracellular amounts",
                        3: "non-finite transfer or overdrawn intracellular pool",
-                       4: "invalid intracellular reaction result, check TIME_STEP * k_reaction"}
+                       4: "invalid intracellular reaction result, check TIME_STEP * k_reaction",
+                       5: "increase CELL_EXCHANGE_CAPACITY to cover all finite pools at risk of depletion"}
             reject_trial(f"Invalid aggregated CELL exchange: {reasons[error]}")
 
 
@@ -141,9 +165,9 @@ class ExitAfterDiffusionSubsteps(pyflamegpu.HostCondition):
     """Check stability every substep and early exit at group checkpoints.
 
     The ECM kernel flags any species whose projected drift or transfer
-    balance fails the tolerance test. Continue if any node is pending and
-    the field changed. Under fixed inputs, a repeated float32 field cannot
-    advance further. Count such stops separately when the test still fails.
+    balance fails the tolerance test. A pending value of 2 vetoes both
+    stopping criteria. A repeated field can still change after a finite
+    producer runs out. With stable exchange, count roundoff stops separately.
     """
 
     def __init__(self, substeps, check_interval=0):
@@ -162,11 +186,10 @@ class ExitAfterDiffusionSubsteps(pyflamegpu.HostCondition):
         if completed_substeps < self.substeps:
             if not self.check_interval or completed_substeps % self.check_interval:
                 return pyflamegpu.CONTINUE
-            if api.agent("ECM").maxUInt8("diffusion_pending"):
-                if api.agent("ECM").maxUInt8("diffusion_changed"):
+            pending = api.agent("ECM").maxUInt8("diffusion_pending")
+            if pending:
+                if pending == 2 or api.agent("ECM").maxUInt8("diffusion_changed"):
                     return pyflamegpu.CONTINUE
-                # All inputs except C are frozen. An identical float32 field
-                # will repeat exactly, even if the analytic residual persists.
                 self.roundoff_stops += 1
             self.early_exits += 1
         self.calls += 1
@@ -210,6 +233,8 @@ class DiffusionEngine:
         self.size = config["N_SPECIES"]
         self.dimensions = config["ECM_AGENTS_PER_DIR"]
         self.cells = config["INCLUDE_CELLS"]
+        self.correction = self.cells and config["CELL_EXCHANGE_CORRECTION"]
+        self.capacity = exchange_capacity(config) if self.cells else 0
         env = model.Environment()
         env.newPropertyUInt("INCLUDE_CELLS", int(self.cells))
         env.newPropertyFloat("DIFFUSION_CFL_SAFETY", config["DIFFUSION_CFL_SAFETY"])
@@ -219,25 +244,56 @@ class DiffusionEngine:
         ecm = model.Agent("ECM")
         for name in ("diffusion_boundary", "diffusion_vascular_floor"):
             ecm.newVariableArrayFloat(name, self.size, [-1.0] * self.size)
-        ecm.newRTCFunctionFile("multiscale_ecm_diffusion_prepare", "multiscale_ecm_diffusion_prepare.cpp")
-        ecm.newRTCFunctionFile("multiscale_ecm_diffusion_commit", "multiscale_ecm_diffusion_commit.cpp")
+        self._kernel(ecm, "multiscale_ecm_diffusion_prepare")
+        self._kernel(ecm, "multiscale_ecm_diffusion_commit")
         if self.cells:
             self._register_exchange()
         self.clocks = [self._new_clock(i, group) for i, group in enumerate(config["DIFFUSION_GROUPS"])]
 
+    def _kernel(self, agent, name):
+        """Compile only the selected exchange policy and its fixed GPU array sizes."""
+        filename = f"{name}.cpp"
+        source = (f"#define CELL_EXCHANGE_CORRECTION {int(self.correction)}\n"
+                  f"#define CELL_EXCHANGE_CAPACITY {self.capacity}\n"
+                  f'#line 1 "{filename}"\n' + _read_kernel(filename))
+        return agent.newRTCFunction(name, source)
+
+    def _exchange_buffers(self, env):
+        """Declare the same layout on the parent and each ECM clock."""
+        voxels = self.config["ECM_POPULATION_SIZE"]
+        names = ["C_SP_MACRO", "C_SP_LOSS_MACRO", "EXCHANGE_OFFSET"]
+        # The parent publishes C_SP_MACRO even with transport disabled.
+        for name in names[1:]:
+            env.newMacroPropertyFloat(name, self.size, voxels)
+        if self.capacity:
+            # Slot 0 marks the end of a voxel's list. Every clock visits only
+            # records belonging to its active species. Stock is in amount units.
+            slots = self.capacity + 1
+            env.newMacroPropertyUInt("EXCHANGE_HEAD", voxels)
+            for name in ("EXCHANGE_NEXT", "EXCHANGE_SPECIES"):
+                env.newMacroPropertyUInt(name, slots)
+            for name in ("EXCHANGE_A", "EXCHANGE_B"):
+                env.newMacroPropertyFloat(name, slots)
+            env.newMacroPropertyDouble("EXCHANGE_STOCK", slots)
+            env.newMacroPropertyFloat("EXCHANGE_TAIL", self.size + 1)
+            names.extend(("EXCHANGE_HEAD", "EXCHANGE_NEXT", "EXCHANGE_SPECIES", "EXCHANGE_A",
+                          "EXCHANGE_B", "EXCHANGE_STOCK", "EXCHANGE_TAIL"))
+        return names
+
     def _register_exchange(self):
         """Allocate shared voxel buffers and retain each cell's own transfer coefficients."""
-        # model.py declares C_SP_MACRO. These two arrays have the same dimensions.
-        for name in ("C_SP_LOSS_MACRO", "EXCHANGE_OFFSET"):
-            self.model.Environment().newMacroPropertyFloat(name, self.size, self.config["ECM_POPULATION_SIZE"])
+        env = self.model.Environment()
+        self._exchange_buffers(env)
         cell = self.model.Agent("CELL")
+        if self.capacity:
+            env.newMacroPropertyUInt("EXCHANGE_COUNT")
+            cell.newVariableUInt("exchange_first", 0)
         cell.newVariableUInt8("exchange_error", 0)
         cell.newVariableInt("exchange_voxel", -1)
         cell.newVariableArrayFloat("exchange_source", self.size)
         cell.newVariableArrayFloat("exchange_loss", self.size)
-        cell.newRTCFunctionFile("multiscale_cell_exchange", "multiscale_cell_exchange.cpp").setMessageInput(
-            "ecm_grid_location_message")
-        cell.newRTCFunctionFile("multiscale_cell_account", "multiscale_cell_account.cpp")
+        self._kernel(cell, "multiscale_cell_exchange").setMessageInput("ecm_grid_location_message")
+        self._kernel(cell, "multiscale_cell_account")
         self.exchange_check = CheckCellExchange()
 
     def _new_clock(self, index, group):
@@ -273,22 +329,28 @@ class DiffusionEngine:
         if group.early_exit:
             ecm.newVariableUInt8("diffusion_pending", 0)
             ecm.newVariableUInt8("diffusion_changed", 0)
-        buffers = ("C_SP_MACRO", "C_SP_LOSS_MACRO", "EXCHANGE_OFFSET") if self.cells else ()
+        buffers = ()
         if self.cells:
             ecm.newVariableInt("grid_lin_id")
-        for buffer in buffers:
-            env.newMacroPropertyFloat(buffer, self.size, config["ECM_POPULATION_SIZE"])
+            env.newMacroPropertyFloat("C_SP_MACRO", self.size, config["ECM_POPULATION_SIZE"])
+            buffers = self._exchange_buffers(env)
+            if self.capacity:
+                env.newPropertyFloat("ECM_VOXEL_VOLUME", config["ECM_VOXEL_VOLUME"])
+                # Cache a single-species list's identity and zero-flux bound
+                # between substeps. Mixed lists always use the general solve.
+                ecm.newVariableUInt8("exchange_species")
+                ecm.newVariableFloat("exchange_idle_below")
         _new_diffusion_message(sub, self.size, self.dimensions, config["HETEROGENEOUS_DIFFUSION"])
-        ecm.newRTCFunctionFile("multiscale_ecm_diffusion_output", "multiscale_ecm_diffusion_output.cpp").setMessageOutput(
-            "multiscale_ecm_diffusion_message")
-        ecm.newRTCFunctionFile("multiscale_ecm_diffusion_step", "multiscale_ecm_diffusion_step.cpp").setMessageInput(
-            "multiscale_ecm_diffusion_message")
+        self._kernel(ecm, "multiscale_ecm_diffusion_output").setMessageOutput("multiscale_ecm_diffusion_message")
+        self._kernel(ecm, "multiscale_ecm_diffusion_step").setMessageInput("multiscale_ecm_diffusion_message")
         sub.newLayer("Publish_Concentrations").addAgentFunction("ECM", "multiscale_ecm_diffusion_output")
         sub.newLayer("Diffusion_Step").addAgentFunction("ECM", "multiscale_ecm_diffusion_step")
         condition = ExitAfterDiffusionSubsteps(group.substeps, interval)
         sub.addExitCondition(condition)
         binding = self.model.newSubModel(name, sub)
         binding.bindAgent("ECM", "ECM", True, True)
+        if self.capacity:
+            binding.SubEnvironment().mapProperty("ECM_VOXEL_VOLUME", "ECM_VOXEL_VOLUME")
         for buffer in buffers:
             binding.SubEnvironment().mapMacroProperty(buffer, buffer)
         for prop in ("ECM_AGENTS_PER_DIR", "ECM_DEGRADATION_RATE_MULTI", "HETEROGENEOUS_DIFFUSION",

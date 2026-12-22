@@ -2865,6 +2865,8 @@ class ModelParameterConfig:
         init_cell_consumption_rates: list = None,
         init_cell_production_rates: list = None,
         de_novo_production: list = None,
+        cell_exchange_correction: bool = True,
+        cell_exchange_capacity: int = None,
         init_cell_reaction_rates: list = None,
         # Cell interactions & derived
         dead_cells_disappear: bool = None,
@@ -3088,6 +3090,8 @@ class ModelParameterConfig:
         self.INIT_CELL_CONSUMPTION_RATES = init_cell_consumption_rates
         self.INIT_CELL_PRODUCTION_RATES = init_cell_production_rates
         self.DE_NOVO_PRODUCTION = de_novo_production
+        self.CELL_EXCHANGE_CORRECTION = cell_exchange_correction
+        self.CELL_EXCHANGE_CAPACITY = cell_exchange_capacity
         self.INIT_CELL_REACTION_RATES = init_cell_reaction_rates
         self.DEAD_CELLS_DISAPPEAR = dead_cells_disappear
         self.INCLUDE_CELL_FNODE_REPULSION = include_cell_fnode_repulsion
@@ -3660,6 +3664,8 @@ def build_model_config_from_namespace(ns: dict) -> ModelParameterConfig:
         init_cell_consumption_rates=ns.get("INIT_CELL_CONSUMPTION_RATES"),
         init_cell_production_rates=ns.get("INIT_CELL_PRODUCTION_RATES"),
         de_novo_production=ns.get("DE_NOVO_PRODUCTION"),
+        cell_exchange_correction=ns.get("CELL_EXCHANGE_CORRECTION", True),
+        cell_exchange_capacity=ns.get("CELL_EXCHANGE_CAPACITY"),
         init_cell_reaction_rates=ns.get("INIT_CELL_REACTION_RATES"),
         dead_cells_disappear=ns.get("DEAD_CELLS_DISAPPEAR"),
         include_cell_fnode_repulsion=ns.get("INCLUDE_CELL_FNODE_REPULSION"),
@@ -4487,6 +4493,25 @@ def expected_min_diffusion_spacing(ns):
     return minimum_spacing
 
 
+def exchange_capacity(ns):
+    """Reserve one slot per potentially limited cell-species pair across all voxels."""
+    if not isinstance(ns["CELL_EXCHANGE_CORRECTION"], bool):
+        raise ValueError("CELL_EXCHANGE_CORRECTION must be True or False")
+    capacity = ns["CELL_EXCHANGE_CAPACITY"]
+    if capacity is not None and (type(capacity) is not int or capacity <= 0):
+        raise ValueError("CELL_EXCHANGE_CAPACITY must be None or a positive integer")
+    if not ns["CELL_EXCHANGE_CORRECTION"]:
+        return 0
+    if capacity is None:
+        finite = sum(1 for rate, synthetic in zip(ns["INIT_CELL_PRODUCTION_RATES"], ns["DE_NOVO_PRODUCTION"])
+                     if rate > 0 and not synthetic)
+        capacity = ns["MAX_EXPECTED_N_CELLS"] * finite
+    # Slot zero terminates a list. The remaining indices fit in a uint32.
+    if not 0 <= capacity < 2**32 - 1:
+        raise ValueError("CELL_EXCHANGE_CAPACITY exceeds the 32-bit slot range")
+    return capacity
+
+
 def validate_diffusion_parameters(ns):
     """Validate after JSON/variant overrides, before constructing GPU schemas."""
     size = ns["N_SPECIES"]
@@ -4500,6 +4525,7 @@ def validate_diffusion_parameters(ns):
         if (not isinstance(de_novo, (list, tuple)) or len(de_novo) != size
                 or any(not isinstance(v, int) or v not in (0, 1) for v in de_novo)):
             raise ValueError("DE_NOVO_PRODUCTION must have one 0 or 1 per species")
+        exchange_capacity(ns)
         volume = ns["ECM_VOXEL_VOLUME"]
         if (isinstance(volume, bool) or not isinstance(volume, (int, float))
                 or not math.isfinite(volume) or volume <= 0):
