@@ -15,9 +15,9 @@
  *      is steered toward the centroid of those neighbours (rosette centre proxy).
  *      beta_xy = RG_LUMEN_BIAS_STRENGTH * commit_level
  *      (NEP: multiplied by epi_level * 0.1)
- *      Falls back to XY suppression (existing behaviour) when no RG neighbours.
+ *      Suppress XY when the neighbour count is below the threshold.
  *
- *   iPSC / cells outside morphogen gate: random XY noise (unchanged).
+ *   iPSC / cells outside morphogen gate: random XY noise.
  *
  * Layer: L6b_RG_Polarity_Update — after ECM diffusion and L1 spatial broadcast.
  *

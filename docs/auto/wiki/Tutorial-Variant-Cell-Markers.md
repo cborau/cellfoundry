@@ -163,11 +163,12 @@ Open `configure_layers()` in [`cell_markers/__init__.py`](../../../variants/cell
 
 | Schedule portion | Purpose and dependency |
 | --- | --- |
-| L0 | Conditional vascular updates and multiscale boundary preparation before publication. |
+| L0 | Update vascular supply when vascularization is enabled. |
 | L1 | Required generic agent/message broadcasts for enabled features. |
 | L2 | Conditional boundary and fibre-remodeling interactions. |
-| L3 | Conditional metabolism and core cell-cycle sequence; CELL division is disabled/rejected in this example. |
-| L4–L6 | Conditional concentration/diffusivity updates, ECM interaction, multiscale substeps/commit and diffusion boundaries. |
+| L3 | Compute spring forces on the ECM grid when boundaries move. |
+| L4–L5 | Update local diffusivity as needed, prepare boundary values, collect CELL rates, advance diffusion, publish the field and update intracellular amounts. |
+| L6 | The cell-marker variant requires the cell cycle to be disabled, so this stage is inactive. |
 | L7 | Conditional mechanics and CELL stress finalization. |
 | L8 | CELL movement and conditional fibre/adhesion/boundary/ECM/vascular movement. |
 | M1 | CELL emits MARKER at its updated position. |
@@ -200,7 +201,7 @@ model.newLayer("M4_MARKER_Age").addAgentFunction("MARKER", "marker_age")
 
 The two M3 functions use different agent populations and only read the same message list, so they can share a layer. Birth and publication need different layers, as do observation and death. Putting aging before publication would change the meaning of lifetime; putting birth after publication would delay the first report by a step.
 
-When multiscale diffusion is enabled, this full schedule explicitly invokes `ctx.add_multiscale_diffusion_layers()` after concentration/diffusivity preparation. The helper owns internal solver substeps, while the variant still owns the surrounding order. Marker observation remains on the parent time step; it does not execute once per diffusion substep.
+When diffusion is enabled, `ctx.add_multiscale_diffusion_layers()` schedules the L4–L5 operations, including CELL metabolism. Marker observation runs once per main step after movement.
 
 Core initialization and end-of-step output callbacks are separate from this GPU layer list. The capacity guard runs after GPU layers before normal core end-of-step output. Variant analysis callbacks registered in `register_runtime()` also run on the host after the GPU work.
 

@@ -1,5 +1,5 @@
 /**
- * cell_rg_differentiation  [RG variant - new function]
+ * cell_rg_differentiation  [RG variant]
  *
  * Purpose:
  *   Drive iPSC -> NEP -> RG differentiation via a logistic ODE gated by
@@ -8,15 +8,14 @@
  *   crosses a threshold, the agent's cell_type is updated and its k_production
  *   for species 2 is synchronised with the new type.
  *
- * Layer: L3b_RG_Differentiation - after L3 (metabolism; fresh C_sp values)
- *        and before L4 (ECM Csp update; so updated k_production is used in
- *        the same step's diffusion solve).
+ * Layer: L6_RG_Differentiation reads extracellular species 2 from C_SP_MACRO
+ *        after diffusion and CELL accounting. A change to k_production[2]
+ *        affects exchange in the next main step.
  *
- * Message input: cell_spatial_location_message (same spatial message broadcast
- *                in L1; read-only - neighbours are from the previous step, but
- *                this one-step lag is acceptable for slow differentiation ODEs).
+ * Message input: cell_spatial_location_message contains the L1 neighbour
+ *                snapshot taken before cell division and transport.
  *
- * New env properties (registered in variants/radial_glia/__init__.py):
+ * Environment properties:
  *   RG_COMMIT_RATE             [1/s]       - morphogen-independent basal rate
  *   RG_COMMIT_AUTOCRINE_RATE   [1/(s.a.u.)]- per-unit morphogen drive
  *   RG_COMMIT_INHIBIT_RATE     [1/s]       - Notch-Delta lateral inhibition rate

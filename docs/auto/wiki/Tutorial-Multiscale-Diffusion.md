@@ -127,7 +127,7 @@ Movement, intracellular reactions and vascular updates occur once per main step.
 | `DIFFUSION_MIN_SPACING` | Three positive lower bounds on neighbor spacing in µm, or `null` to estimate them from the domain and prescribed boundary movement. |
 | `DIFFUSION_CFL_SAFETY` | Safety factor for the explicit diffusion stability limit; strictly between 0 and 1. |
 | `DIFFUSION_MAX_SUBSTEPS` | Maximum allowed substeps per group; planning fails if this is exceeded. |
-| `DIFFUSION_EARLY_EXIT` | Default `null` allows convergence checks for every long clock. A list of booleans controls each species. Set `false` for species that must run the full transient. |
+| `DIFFUSION_EARLY_EXIT` | In JSON, `null` allows checks for every species with more substeps than the check interval. For three species, `[true, false, false]` allows only species 0 to stop early. Use `[false, false, false]` to run every planned substep. |
 | `DIFFUSION_CHECK_INTERVAL` | Number of substeps between checks, default 100. A budget at or below this number incurs no checks. |
 | `DIFFUSION_REL_TOL` | Relative tolerance on estimated remaining field drift, default `1e-5`. |
 | `DIFFUSION_ABS_TOL` | Absolute tolerance in the concentration units of the fields, default `1e-8`. Choose it for the smallest relevant signal. |
@@ -211,7 +211,7 @@ In the copy, update or add the following entries, keeping the other settings fro
 
 These entries belong inside the copied JSON object; do not append a second object. Inherited settings keep vascularization, cell division, fibre interactions and lumen disabled, and save every main step.
 
-With `N_CELLS = 1`, the model initializes the cell at `(0, 0, 0)`. Zero motility and disabled mechanical interactions keep it there. The cell consumes species 0 and secretes species 1 and 2. `DE_NOVO_PRODUCTION = 1` allows secretion without drawing down an intracellular reservoir; `INIT_ECM_SAT_CONCENTRATION_VALS` supplies the secretion target concentrations. These settings provide an illustrative source-and-sink experiment.
+With `N_CELLS = 1`, the model initializes the cell at `(0, 0, 0)`. Zero motility and disabled mechanical interactions keep it there. The cell consumes species 0 and secretes species 1 and 2. `DE_NOVO_PRODUCTION = [0, 1, 1]` allows secretion of species 1 and 2 without drawing down their intracellular reservoirs. `INIT_ECM_SAT_CONCENTRATION_VALS` supplies the secretion target concentrations.
 
 Run the 100-second example:
 
@@ -282,9 +282,11 @@ C_next = (C* + h A) / (1 + h B)
 
 Here `h` is the planned substep duration. Apply a vascular floor, then any prescribed boundary value. A fixed supply can replenish several voxel inventories during a main interval. Include the supply when checking mass. In a closed system with no decay, reaction or de novo production, compare `sum(V0 C) + sum(M_sp)` before and after the step.
 
-The solver freezes cell positions and rates during the main interval. For finite secretion with positive saturation, it limits `p` to `min(k_production, M_start / (V S T))`. This reserves at most the initial pool, even if the voxel stays empty. This conservative approximation can reduce secretion when uptake refills the pool during that interval. Reduce `TIME_STEP` and check sensitivity where this matters. De novo production uses the full rate.
+The solver freezes cell positions and rates during the main interval. For finite secretion with positive saturation, it limits `p` to `min(k_production, M_start / (V S T))`. This reserves at most the initial pool, even if the voxel stays empty. De novo production uses the full rate.
 
-After transport, each cell receives `T (b C_mean − a)` units. For de novo production, only a positive net uptake increases the pool. The existing intracellular reactions of species 0 and 1 still run once, before division in the default schedule. Dead cells contribute no rates. A negative pool beyond roundoff or a negative reaction result rejects the run.
+**Finite pools and simultaneous uptake.** The cap limits production independently of uptake. It can change the direction of net exchange. For example, take unit cell and voxel volumes, a 1 s step, saturation 1, initial voxel concentration 0.3 and cell amount 0.2. With both rate constants at 1 per second, the cap sets `p = 0.2` while `u = 1`. One isolated substep gives `C_next = (0.3 + 0.2) / (1 + 0.2 + 1) = 0.22727`. The cell gains 0.07273 units. Check sensitivity to `TIME_STEP` when this cap is active. Increasing the diffusion substep count alone leaves the cap unchanged.
+
+After transport, each cell receives `T (b C_mean − a)` units. For de novo production, only a positive net uptake increases the pool. Intracellular reactions run once per main step before division in the default schedule. Species 0 is consumed first. Production of species 1 uses the remaining amount of species 0. Dead cells contribute no rates. A negative pool beyond roundoff or a negative reaction result rejects the run.
 
 ### Early exit and cell accounting
 
