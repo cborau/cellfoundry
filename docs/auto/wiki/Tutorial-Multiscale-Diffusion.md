@@ -271,22 +271,40 @@ This example allows early exit for species 0 and integrates the full transient f
 
 Consider a unit voxel containing one unit of substrate and two unit-volume cells with uptake rates of 1.5 per second. Over one second, separate backward Euler proposals each request 0.6 units from the same initial stock. Atomic additions preserve both requests and would leave −0.2. The joint update leaves 0.25 and credits 0.375 to each cell.
 
-For each species, a live cell adds two coefficients to its nearest ECM node once per main step. Let `V` be the cell volume, `V0` the reference voxel volume, `S` the local saturation concentration, `p` the effective production rate, `u` the consumption rate and `T` the main interval.
+Once per main step, each live cell computes two coefficients per species and identifies its nearest ECM node. Let `V` be the cell volume, `V0` the reference voxel volume, `S` the local saturation concentration, `p` the effective production rate, `u` the consumption rate and `T` the main interval.
 
 ```text
 a = V p S                     b = V (p + u)
-A = sum(a) / V0               B = sum(b) / V0
+A = sum(a) / V0               B = sum(b) / V0     (untracked cells)
 C* = (C + h diffusion_rate) exp(-h decay_rate)
-C_next = (C* + h A) / (1 + h B)
+C_aggregate = (C* + h A) / (1 + h B)
 ```
 
 Here `h` is the planned substep duration. Apply a vascular floor, then any prescribed boundary value. A fixed supply can replenish several voxel inventories during a main interval. Include the supply when checking mass. In a closed system with no decay, reaction or de novo production, compare `sum(V0 C) + sum(M_sp)` before and after the step.
 
-The solver freezes cell positions and rates during the main interval. For finite secretion with positive saturation, it limits `p` to `min(k_production, M_start / (V S T))`. This reserves at most the initial pool, even if the voxel stays empty. De novo production uses the full rate.
+### Choosing how to handle finite pools
 
-**Finite pools and simultaneous uptake.** The cap limits production independently of uptake. It can change the direction of net exchange. For example, take unit cell and voxel volumes, a 1 s step, saturation 1, initial voxel concentration 0.3 and cell amount 0.2. With both rate constants at 1 per second, the cap sets `p = 0.2` while `u = 1`. One isolated substep gives `C_next = (0.3 + 0.2) / (1 + 0.2 + 1) = 0.22727`. The cell gains 0.07273 units. Check sensitivity to `TIME_STEP` when this cap is active. Increasing the diffusion substep count alone leaves the cap unchanged.
+`CELL_EXCHANGE_CORRECTION = True` keeps each cell's production and consumption rates. At nonnegative extracellular concentration the maximum net release is `a` amount units per second. A finite pool with `M_start >= T a` is therefore safe to aggregate for the entire main interval. The same sums cover uptake-only cells and de novo producers. With no other cells at this node, use `C_aggregate` directly.
 
-After transport, each cell receives `T (b C_mean − a)` units. For de novo production, only a positive net uptake increases the pool. Intracellular reactions run once per main step before division in the default schedule. Species 0 is consumed first. Production of species 1 uses the remaining amount of species 0. Dead cells contribute no rates. A negative pool beyond roundoff or a negative reaction result rejects the run.
+**Local correction.** A finite pool with `M_start < T a` goes into its voxel's list. The ECM agent solves for one common concentration at every substep. Each tracked cell contributes a signed amount `q`. Negative values mean uptake.
+
+```text
+q_i = min(M_i, h (a_i − b_i C_next))
+V0 (C_next − C*) = h V0 (A − B C_next) + sum(q_i)
+M_i_next = M_i − q_i
+```
+
+With a single candidate the node can evaluate the free and stock-limited balances directly. With several, start with all rates unrestricted. If a cell would release more than it has, replace its entire net contribution by its available amount. Solve again using the same `C*`. The concentration can only decrease, so each pass fixes at least one additional transfer until all satisfy their bounds. Only this node repeats the exchange calculation. The neighbor stencil runs once per substep.
+
+For example, consider two cells with unit volumes, both rates 1/s, saturation 1, initial amounts 0.05 and 0.09, and a unit voxel initially at 0.3. Over 1 s the free solution is 0.46, asking each cell for 0.08. Fixing the first at 0.05 gives 0.45, so the second would now release 0.10. Fixing it at 0.09 gives the final 0.44. The voxel gains 0.14 and both pools reach zero.
+
+Stocks change only after a solution is accepted. Uptake is available for secretion in the very next substep. A vascular floor and then a prescribed concentration constrain every trial. When all tracked cells at a node produce a single species and their pools are empty, they exchange nothing while the imposed or computed concentration stays below all their `a/b` thresholds. The solver checks that condition each substep, including after diffusion brings in material.
+
+**Aggregate approximation.** `CELL_EXCHANGE_CORRECTION = False` omits tracking. For a finite pool with positive saturation the model sets `p = min(k_production, M_start / (V S T))` for the whole interval. This protects the pool even at zero extracellular concentration. It can reduce net secretion or reverse its direction. Reducing the diffusion timestep alone leaves this cap unchanged.
+
+For one cell with unit volumes, both rates 1/s, saturation 1, initial voxel concentration 0.3, amount 0.2 and one 1 s substep, enabling correction gives `C_next = 1.3 / 3 = 0.43333`. The cell releases 0.13333. Disabling correction gives `p = 0.2`, `C_next = 0.5 / 2.2 = 0.22727` and uptake of 0.07273. Both calculations conserve total amount. Compare the field and the cell pools as well as total mass when choosing the setting.
+
+**Accounting.** After transport, each untracked cell receives `T (b C_mean − a)` units. For de novo production, only a positive net uptake increases the pool. Tracked cells read their own remaining amounts and account separately for any time skipped on early exit. Customize the intracellular reactions in `multiscale_cell_account.cpp`. They run once per main step before division in the default schedule. Dead cells contribute no rates.
 
 ### Early exit and cell accounting
 
@@ -303,7 +321,9 @@ The discrete increment evaluates the same constrained step before rounding the n
 
 The second check tests the local balance of supply and demand. In a closed voxel with uptake alone, even a small change in concentration accounts for all the uptake. Holding the field fixed while continuing to credit the cell would create mass. A prescribed supply can instead keep the concentration constant as the cell consumes material. The two checks distinguish those cases. They give no general error guarantee for cell amounts or downstream decisions. Repeat representative runs with early exit disabled.
 
-If the entire float32 field repeats exactly under frozen inputs, further steps would reproduce it exactly. When the analytical increment still exceeds tolerance, the solver counts that exit separately in `roundoff_stops`. A repeat can indicate limited precision. It does not establish physical equilibrium. A changing group that fails the check continues at the original timestep, up to `N`. The CFL check still runs at every executed substep. The next main step starts a fresh solve with updated cells, geometry and sources.
+A field can repeat while a finite pool is running out. At a checkpoint the solver checks each tracked pool against the net release needed over the remaining time at the held concentration. Impending depletion vetoes both tolerance and roundoff stops. An already empty pool with no net uptake can remain empty. For a valid exit, `EXCHANGE_TAIL` records the remaining seconds separately for each species.
+
+If the entire float32 field repeats exactly and the exchange law remains valid, the solver can hold the field. When the analytical increment still exceeds tolerance, the solver counts that exit separately in `roundoff_stops`. A repeat can indicate limited precision. It does not establish physical equilibrium. A changing group that fails the check continues at the original timestep, up to `N`. The CFL check still runs at every executed substep. The next main step starts a fresh solve with updated cells, geometry and sources.
 
 For an exit after `j` substeps, hold the last field over the remaining duration. Use the same rule for cell accounting.
 
@@ -319,6 +339,12 @@ The offset accumulates only at voxels with a concentration-dependent flux. It av
 **Memory use**
 
 CELL exchange temporarily reuses `C_SP_MACRO` for `A`. Two additional float32 arrays hold `B` and the offset. Together these require `8 × N_SPECIES × ECM_POPULATION_SIZE` bytes, about 1.40 MiB for 61,206 nodes and three species. Each CELL stores two floats per species, an index and an error flag. Runs without cells skip the exchange buffers. Each group eligible for early exit uses two one-byte flags per node. These counts exclude framework allocations and alignment.
+
+When correction has positive capacity, each voxel has one 4-byte head and each cell has one 4-byte index. Each clock uses a one-byte species tag and a four-byte threshold per voxel. One shared slot stores a 4-byte link, a 4-byte species index, two 4-byte rates and an 8-byte amount. Cell size alone cannot determine occupancy. Several centers can map to one grid node, and a single large cell can still overdraw its own pool.
+
+`CELL_EXCHANGE_CAPACITY = None` reserves `MAX_EXPECTED_N_CELLS` slots per finite species with a positive initial production rate. For one million expected cells and one such species, the records require about 22.9 MiB. `CELL_EXCHANGE_CAPACITY = 100000` reserves about 2.29 MiB for up to 100,000 simultaneous cell-species pairs across the grid. This setting also covers variants that enable production dynamically. An overflow rejects the run before transport. A candidate-free configuration with zero capacity allocates no list.
+
+To compare both settings on matched, fixed-step simulations, run `python tools/benchmark_cell_exchange.py --output result_files/exchange.json`. The benchmark varies cell count and the fraction of cells starting with low stores. It uses a closed 50 × 40 × 25 grid, four 1 s main steps and eight substeps per step. The JSON includes timings, mass drift and errors against a float64 reference. Run `python tools/validate_diffusion_exchange.py` for smaller checks of finite stocks, early exit and external supply.
 
 Single-run output reports executed and planned substeps, early exits and the subset of roundoff stops for eligible groups. Saved model configurations include `DIFFUSION_STATISTICS` for every group. Ensemble runs do not report per-run counters.
 
