@@ -2,8 +2,8 @@
 
 Run: python tools/validate_multiscale_diffusion.py --gpu --output report.json
 Without --gpu this runs the scheduler and independent NumPy reference only.
-The GPU harness uses the same definitions in model.py and RTC sources as model.py,
-specialized in memory: it never changes N, N_SPECIES, or checked-in sources.
+The GPU harness imports the production DiffusionEngine. It specializes RTC
+dimensions in memory and leaves the configured grid and sources untouched.
 """
 
 import argparse

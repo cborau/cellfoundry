@@ -190,6 +190,40 @@ def check_exchange_balance():
     return dict(executed=info["actual_substeps"], remaining=remaining, uptake=uptake, closed_mass_error=error)
 
 
+def check_held_gradient():
+    """Verify uptake when a changing, supplied field stops by tolerance."""
+    initial = np.zeros((3, 5, 3, 3))
+    initial[0] = 0.2
+    center = (2, 1, 1)
+    h, rate = 0.05, 0.1
+    args = (initial, [1, 0, 0], [1] * 3, 20, [h, 20, 20], 1)
+    options = dict(cells=[dict(position=center, radius=UNIT_RADIUS, k_consumption=[rate, 0, 0])],
+                   fixed=[[1, 1, -1, -1, -1, -1], [-1] * 6, [-1] * 6])
+    full, fixed = run_gpu(*args, **options, early_exit=[False] * 3)
+    field, info = run_gpu(*args, **options, rel_tol=0.001)
+    executed = info["actual_substeps"][0][0]
+    planned = info["substeps"][0]
+    assert 0 < executed < planned and not any(info["roundoff_stops"])
+    # Independently integrate the first j samples, then hold sample j.
+    ref = initial[:1].copy()
+    ref[0, [0, -1]] = 1
+    diffusion = np.ones_like(ref)
+    exposure = []
+    for _ in range(executed):
+        ref = reference_step(ref, diffusion, [1] * 3, h, [0])
+        ref[0, [0, -1]] = 1
+        ref[(0,) + center] /= 1 + h * rate
+        exposure.append(ref[(0,) + center])
+    expected = h * rate * (sum(exposure) + (planned - executed) * exposure[-1])
+    uptake = amounts(info)[0, 0]
+    np.testing.assert_allclose(uptake, expected, rtol=3e-6)
+    field_error = float(np.max(abs(field - full)))
+    uptake_error = float(abs(uptake / amounts(fixed)[0, 0] - 1))
+    assert 0 < field_error < 0.001 and uptake_error < 0.001
+    return dict(executed=executed, planned=planned, field_linf_vs_full=field_error,
+                uptake_relative_error_vs_full=uptake_error, uptake_error_vs_held=float(abs(uptake - expected)))
+
+
 def check_many_species():
     """Independent clocks and non-unit voxel volumes with off-node cells."""
     initial = np.ones((5, 3, 3, 3))
@@ -326,7 +360,8 @@ def main():
     import pyflamegpu
     results = dict(python=platform.python_version(), pyflamegpu=pyflamegpu.VERSION_FULL)
     for test in (check_crowding, check_automatic_clocks, check_depletion, check_mixed_exchange, check_supplied_voxels,
-                 check_supply_release, check_exchange_balance, check_many_species, check_stopping, check_guards):
+                 check_supply_release, check_exchange_balance, check_held_gradient, check_many_species,
+                 check_stopping, check_guards):
         results[test.__name__] = test()
         print(f"Passed {test.__name__}", flush=True)
     if args.benchmark:
