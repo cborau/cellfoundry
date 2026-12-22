@@ -916,15 +916,20 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
 **Type:** `agent`  
 **Source:** [Open multiscale_cell_account.cpp](https://github.com/cborau/cellfoundry/blob/master/multiscale_cell_account.cpp)
 
-- 🔸 **Purpose:** Integrate net uptake using the voxel's mean end-of-substep concentration.
+- 🔸 **Purpose:** Once per main step, apply each live cell's share of extracellular exchange, evaluate its intracellular reactions and store the resulting amounts and concentrations. This kernel runs after `multiscale_ecm_diffusion_commit`.
 - ⬇️ **Inputs:**
-  - Committed C_SP_MACRO and EXCHANGE_OFFSET from the diffusion substeps
-  - CELL exchange_voxel, exchange_source, exchange_loss, radius, M_sp and k_reaction
-  - TIME_STEP and DE_NOVO_PRODUCTION
+  - `C_SP_MACRO[i][voxel]` contains the final extracellular concentration for species i.
+  - `EXCHANGE_OFFSET[i][voxel]` corrects that endpoint to the mean used for exchange.
+  - CELL `exchange_voxel`, `exchange_source[i] = a` [amount/s] and `exchange_loss[i] = b` [volume/s]
+  - CELL radius, starting amount `M_sp[i]` and reaction rate `k_reaction[i]` [1/s]
+  - Main step duration `TIME_STEP` [s] and secretion policy `DE_NOVO_PRODUCTION[i]`
 - ⬆️ **Outputs:**
-  - Updated CELL amounts M_sp, concentrations C_sp and exchange_error
+  - CELL `M_sp[i]` is the final intracellular amount and `C_sp[i] = M_sp[i] / cell volume`.
+  - CELL `exchange_error` flags an invalid transfer (3) or reaction result (4).
 - 📝 **Notes:**
-  - Only the cell itself updates its pool. Intracellular reactions run once per main step.
+  - Customize the equations in the marked USER-DEFINED INTRACELLULAR REACTIONS block for your cell types.
+  - In `model.py`, set `INIT_CELL_REACTION_RATES` by species and `CELL_REACTION_MULTIPLIER` by cell type.
+  - For secretion and uptake kinetics, see `multiscale_cell_exchange` and `multiscale_ecm_diffusion_step`.
 - - -
 
 ## 📄 multiscale_cell_exchange.cpp
@@ -933,16 +938,23 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
 **Type:** `agent`  
 **Source:** [Open multiscale_cell_exchange.cpp](https://github.com/cborau/cellfoundry/blob/master/multiscale_cell_exchange.cpp)
 
-- 🔸 **Purpose:** Add each live cell's production and consumption coefficients to its nearest ECM node.
+- 🔸 **Purpose:** Once per main step, assign each live CELL to a voxel and describe its net secretion as `a - b*C`. All cells in that voxel contribute to one exchange equation that the ECM agent solves at every diffusion substep.
 - ⬇️ **Inputs:**
-  - CELL position, radius, dead flag, M_sp and metabolic rates
-  - MessageArray3D with grid_lin_id and C_sp_sat
-  - TIME_STEP, ECM_VOXEL_VOLUME, ECM_AGENTS_PER_DIR, COORDS_BOUNDARIES and DE_NOVO_PRODUCTION
+  - CELL position, radius, dead flag and intracellular amount `M_sp[i]` for species i
+  - CELL rate constants `k_production[i]`, `k_consumption[i]` and `k_reaction[i]` [1/s]
+  - Grid message with voxel index `grid_lin_id` and secretion target `C_sp_sat[i]`
+  - `ECM_AGENTS_PER_DIR`, `COORDS_BOUNDARIES`, `ECM_VOXEL_VOLUME`, `TIME_STEP` and `DE_NOVO_PRODUCTION[i]`
 - ⬆️ **Outputs:**
-  - Atomic sums in C_SP_MACRO (source) and EXCHANGE_LOSS (linear loss)
-  - CELL exchange_voxel, exchange_source, exchange_loss and exchange_error
+  - CELL `exchange_voxel`, `exchange_source[i] = a` [amount/s] and `exchange_loss[i] = b` [volume/s]
+  - Voxel `C_SP_MACRO[i][voxel] = A = sum(a) / ECM_VOXEL_VOLUME` [concentration/s]
+  - Voxel `EXCHANGE_LOSS[i][voxel] = B = sum(b) / ECM_VOXEL_VOLUME` [1/s]
+  - CELL `exchange_error` flags invalid geometry, amounts or rates before diffusion starts.
 - 📝 **Notes:**
-  - The same coefficients serve both the field update and per-cell accounting.
+  - For cell volume V, effective production rate p, uptake rate u and target S, `a = V*p*S` and `b = V*(p + u)`.
+  - The voxel evaluates `A - B*C` using the evolving `ECM.C_sp[i]` at each substep without revisiting the cells.
+  - Preparation clears the shared sums. Reusing `C_SP_MACRO` for A saves one float per species per voxel.
+  - After all species finish, `multiscale_ecm_diffusion_commit` copies the final concentrations into `C_SP_MACRO`.
+  - `multiscale_cell_account` uses each cell's own a and b to update its intracellular amount.
 - - -
 
 ## 📄 multiscale_ecm_diffusion_commit.cpp

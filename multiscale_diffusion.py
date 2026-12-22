@@ -1,4 +1,64 @@
-"""Coupled diffusion and CELL exchange on the ECM grid."""
+"""Schedule extracellular transport and CELL metabolism on the ECM grid.
+
+ECM agents are the diffusion nodes. Each node stores one concentration per
+species in ``ECM.C_sp``. Mechanical links allow the grid to move between main
+steps. FNODE agents represent fibres and can affect local diffusivity.
+
+Integration with the main model
+-------------------------------
+``model.py`` creates DiffusionEngine after declaring the ECM and CELL agents.
+``helper_module.plan_diffusion`` groups species with the same substep count and
+early-exit policy. Each group has one ECM submodel, even for a single substep.
+The diffusion stability bound and any requested maximum timestep determine
+the number N of equal substeps in one main interval T = TIME_STEP.
+
+TIME_STEP_DIFFUSION = None uses the stability bound alone. For T = 1 s and
+TIME_STEP_DIFFUSION = [0.0025, 0.005, 1.0] in seconds, the planner assigns
+[400, 200, 1] updates to species [0, 1, 2] if stability permits these durations.
+With DIFFUSION_EARLY_EXIT = [True, False, False] and DIFFUSION_CHECK_INTERVAL
+set to 100, only species 0 can stop early, after 100, 200 or 300 updates.
+
+Data flow during one main step
+------------------------------
+1. Prepare the grid. Update local diffusivities when enabled, apply vascular
+   floors and prescribed faces, then clear the exchange buffers if cells are
+   present. Positions, transport coefficients and cell rates stay fixed while
+   the submodels run.
+2. Collect CELL rates once. For each species, multiscale_cell_exchange gives
+   each live cell a net secretion rate a - b*C at extracellular concentration C.
+   Dividing the voxel sums of a and b by its reference volume gives A and B.
+   These coefficients stay fixed while the net exchange rate A - B*C varies
+   with C. The term B includes both uptake and the decrease in secretion as C rises.
+3. Advance each group. Each substep publishes the previous ECM field, then
+   applies diffusion, decay and the combined exchange of all cells in a voxel.
+   For h = T/N, the exchange update is (C_after_decay + h*A) / (1 + h*B).
+   Vascular floors and prescribed faces are reapplied. On early exit the last
+   field is held for the remaining time. No CELL functions run in this loop.
+4. Publish the final field for all species. multiscale_cell_account integrates
+   each cell's own exchange over T and applies its intracellular reactions once.
+   Customize those equations in the marked block in multiscale_cell_account.cpp.
+
+When C_SP_MACRO contains a concentration
+---------------------------------------
+The shared arrays are indexed by [species][grid_lin_id]. ECM.C_sp holds the
+evolving concentration throughout. With cells enabled, C_SP_MACRO has two uses.
+
+    Before L5_Diffusion_Prepare   Published concentration (initial or latest)
+    L5_Diffusion_Prepare          Zero, ready to accumulate sources
+    L5_Exchange_Rates and groups  A = sum(a) / voxel volume [concentration/s]
+    After L5_Diffusion_Commit     Final concentration copied from ECM.C_sp
+
+This reuse saves one float32 array of size N_SPECIES * ECM_POPULATION_SIZE.
+EXCHANGE_LOSS holds B [1/s]. Where B is positive, EXCHANGE_OFFSET stores
+the mean concentration over the substep endpoints minus the final value.
+Without cells the solver skips rate collection and accounting. C_SP_MACRO
+keeps the published concentration until the final commit.
+
+Variants call ``ctx.add_multiscale_diffusion_layers()`` once after publishing
+the grid and any source data. Place concentration readers such as chemotaxis
+after that call to sample the completed field. During transport, read ECM.C_sp
+or the substep message. See docs/auto/wiki/Tutorial-Multiscale-Diffusion.md.
+"""
 
 from dataclasses import dataclass
 
@@ -65,7 +125,7 @@ class DiffusionSubmodelDebug(pyflamegpu.HostFunction):
 
 
 class CheckCellExchange(pyflamegpu.HostFunction):
-    """Reject invalid inputs before transport and failed accounting before division."""
+    """Check CELL inputs after rate collection and results after intracellular reactions."""
 
     def run(self, api):
         error = api.agent("CELL").maxUInt8("exchange_error")
@@ -78,7 +138,13 @@ class CheckCellExchange(pyflamegpu.HostFunction):
 
 
 class ExitAfterDiffusionSubsteps(pyflamegpu.HostCondition):
-    """Always enforce CFL. Check for convergence only on long clocks."""
+    """Check stability every substep and early exit at group checkpoints.
+
+    The ECM kernel flags any species whose projected drift or transfer
+    balance fails the tolerance test. Continue if any node is pending and
+    the field changed. Under fixed inputs, a repeated float32 field cannot
+    advance further. Count such stops separately when the test still fails.
+    """
 
     def __init__(self, substeps, check_interval=0):
         super().__init__()
@@ -132,7 +198,11 @@ class _Clock:
 
 
 class DiffusionEngine:
-    """One parent-step exchange and one submodel for each species clock."""
+    """Register ECM submodels and optional CELL exchange on a parent model.
+
+    Construction defines the variables, messages, callbacks and bindings.
+    The caller chooses where transport runs by calling ``add_layers()``.
+    """
 
     def __init__(self, model, config):
         self.model = model
@@ -156,7 +226,8 @@ class DiffusionEngine:
         self.clocks = [self._new_clock(i, group) for i, group in enumerate(config["DIFFUSION_GROUPS"])]
 
     def _register_exchange(self):
-        # C_SP_MACRO holds the production source until the final field commit.
+        """Allocate shared voxel buffers and retain each cell's own transfer coefficients."""
+        # model.py declares C_SP_MACRO. These two arrays have the same dimensions.
         for name in ("EXCHANGE_LOSS", "EXCHANGE_OFFSET"):
             self.model.Environment().newMacroPropertyFloat(name, self.size, self.config["ECM_POPULATION_SIZE"])
         cell = self.model.Agent("CELL")
@@ -170,6 +241,7 @@ class DiffusionEngine:
         self.exchange_check = CheckCellExchange()
 
     def _new_clock(self, index, group):
+        """Bind one species group to the parent ECM population and its shared arrays."""
         config = self.config
         name = f"multiscale_diffusion_group_{index}"
         sub = pyflamegpu.ModelDescription(name)
@@ -235,7 +307,12 @@ class DiffusionEngine:
         return clock
 
     def add_layers(self):
-        """Freeze grid properties and rates, advance transport, then credit cells."""
+        """Insert one complete transport interval into the parent layer sequence.
+
+        With cells enabled, ecm_grid_location_message must be available on
+        entry. Schedule movement and other consumers of the updated field
+        after the commit and CELL accounting layers.
+        """
         layer = self.model.newLayer
         if self.config["HETEROGENEOUS_DIFFUSION"]:
             if self.config["INCLUDE_FIBRE_NETWORK"]:
@@ -258,6 +335,7 @@ class DiffusionEngine:
             layer("L5_Check_Account").addHostFunction(self.exchange_check)
 
     def statistics(self):
+        """Return cumulative planned and executed substeps and stop counts per group."""
         results = []
         for clock in self.clocks:
             group, run = clock.group, clock.condition
