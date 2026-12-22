@@ -223,10 +223,9 @@ For each run, the script modifies **only the working copy**:
 | File(s) | What changes | Example |
 |---------|-------------|---------|
 | `model.py` (line ~56) | `N = 21` → `N = 41` | ECM grid density |
-| `ecm_Csp_update.cpp` | `ECM_POPULATION_SIZE = 9261` → `= 68921` | C++ template param |
-| `ecm_ecm_interaction.cpp` | (same) | |
-| `ecm_boundary_concentration_conditions.cpp` | (same) | |
-| `cell_ecm_interaction_metabolism.cpp` | (same) | |
+| `multiscale_cell_exchange.cpp`, `multiscale_cell_account.cpp` | `ECM_POPULATION_SIZE = 9261` → `= 68921` | C++ template parameter |
+| `multiscale_ecm_diffusion_prepare.cpp`, `multiscale_ecm_diffusion_step.cpp`, `multiscale_ecm_diffusion_commit.cpp` | (same) | |
+| `ecm_vasc_Csp_update.cpp`, `vasc_ecm_cell_spawn.cpp` | (same) | |
 | `cell_move.cpp` | (same) | |
 
 > **Why patch C++ files?**  `ECM_POPULATION_SIZE` is used as a template

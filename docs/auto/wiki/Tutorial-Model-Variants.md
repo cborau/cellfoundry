@@ -411,7 +411,9 @@ def configure_layers(ctx):
 
 Copy a complete existing schedule as a starting point and then edit it explicitly. Register functions in `register_functions()`.
 
-For multiscale diffusion, explicitly call `ctx.add_multiscale_diffusion_layers()` at the appropriate point after cellular exchange and C_sp/D_sp preparation. This shared helper owns the solver's internal substeps and commit. The parent schedule still owns broadcasts, boundary handling, mechanics, and movement. Follow the complete examples for the L0 boundary/L1 publication ordering.
+When `ctx.config["INCLUDE_DIFFUSION"]` is true, call `ctx.add_multiscale_diffusion_layers()` once before movement. Publish the ECM grid for cell exchange or moving boundaries. Publish any FNODE and lumen messages needed for heterogeneous diffusivity before the call.
+
+The helper updates diffusivities, applies boundaries, collects CELL rates, advances the species groups and credits cells. It temporarily stores production in `C_SP_MACRO` and restores the final field before returning. Schedule division before this call for immediate newborn exchange or after it to credit the parent. See [shared voxel exchange](Tutorial-Multiscale-Diffusion#shared-voxel-exchange).
 
 For example, the radial glia variant schedules division before metabolism, then differentiation before polarity and movement. Organoid defines the generic sequence explicitly in its own module. When generic scheduling changes, review variant schedules explicitly; the schedule regression tests help identify divergence.
 

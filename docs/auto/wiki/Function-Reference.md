@@ -199,21 +199,6 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
   - Division logic includes randomization and mass/anchor inheritance.
 - - -
 
-## 📄 cell_ecm_interaction_metabolism.cpp
-
-### 🔹 [cell_ecm_interaction_metabolism](https://github.com/cborau/cellfoundry/blob/master/cell_ecm_interaction_metabolism.cpp)
-**Type:** `agent`  
-**Source:** [Open cell_ecm_interaction_metabolism.cpp](https://github.com/cborau/cellfoundry/blob/master/cell_ecm_interaction_metabolism.cpp)
-
-- 🔸 **Purpose:** Couple each CELL to its nearest ECM voxel for species exchange and run intracellular metabolic reactions with mass-consistent updates.
-- ⬇️ **Inputs:**
-  - CELL position/volume and metabolic rate arrays
-  - ECM voxel concentration fields read from Array3D
-- ⬆️ **Outputs:**
-  - Updated CELL species amounts/concentrations
-  - Atomic updates to ECM concentration macro-property (C_SP_MACRO)
-- - -
-
 ## 📄 cell_fnode_remodel.cpp
 
 ### 🔹 [cell_fnode_remodel](https://github.com/cborau/cellfoundry/blob/master/cell_fnode_remodel.cpp)
@@ -388,23 +373,6 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
   - x_i/y_i/z_i  (anchor positions, when INCLUDE_FOCAL_ADHESIONS)
 - - -
 
-## 📄 ecm_Csp_update.cpp
-
-### 🔹 [ecm_Csp_update](https://github.com/cborau/cellfoundry/blob/master/ecm_Csp_update.cpp)
-**Type:** `agent`  
-**Source:** [Open ecm_Csp_update.cpp](https://github.com/cborau/cellfoundry/blob/master/ecm_Csp_update.cpp)
-
-- 🔸 **Purpose:** Refresh each ECM voxel concentration array from the global macro property buffer.
-- ⬇️ **Inputs:**
-  - Agent variable: grid_lin_id
-  - Environment macro property: C_SP_MACRO
-- ⬆️ **Outputs:**
-  - Updated per-agent C_sp array
-- 📝 **Notes:**
-  - This is the synchronization bridge from macro-level concentration updates
-  - back into per-agent concentration variables.
-- - -
-
 ## 📄 ecm_Dsp_lumen_update.cpp
 
 ### 🔹 [vec3Length_dsp_lumen](https://github.com/cborau/cellfoundry/blob/master/ecm_Dsp_lumen_update.cpp)
@@ -486,20 +454,6 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
   - Updated D_sp array per ECM agent
 - - -
 
-## 📄 ecm_boundary_concentration_conditions.cpp
-
-### 🔹 [ecm_boundary_concentration_conditions](https://github.com/cborau/cellfoundry/blob/master/ecm_boundary_concentration_conditions.cpp)
-**Type:** `agent`  
-**Source:** [Open ecm_boundary_concentration_conditions.cpp](https://github.com/cborau/cellfoundry/blob/master/ecm_boundary_concentration_conditions.cpp)
-
-- 🔸 **Purpose:** Apply boundary concentration conditions to ECM agents located near domain faces.
-- ⬇️ **Inputs:**
-  - ECM position and current species concentrations
-  - Boundary positions and boundary concentration macro properties
-- ⬆️ **Outputs:**
-  - Updated agent C_sp and synchronized C_SP_MACRO values for touched boundaries
-- - -
-
 ## 📄 ecm_ecm_interaction.cpp
 
 ### 🔹 [vec3CrossProd](https://github.com/cborau/cellfoundry/blob/master/ecm_ecm_interaction.cpp)
@@ -514,18 +468,6 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
   - x, y, z: cross product result (modified)
 - - -
 
-### 🔹 [vec3Div](https://github.com/cborau/cellfoundry/blob/master/ecm_ecm_interaction.cpp)
-**Type:** `helper`  
-**Source:** [Open ecm_ecm_interaction.cpp](https://github.com/cborau/cellfoundry/blob/master/ecm_ecm_interaction.cpp)
-
-- 🔸 **Purpose:** Divide a 3D vector (x, y, z) by a scalar divisor in-place.
-- ⬇️ **Inputs:**
-  - x, y, z: vector components (modified)
-  - divisor: scalar value
-- ⬆️ **Outputs:**
-  - x, y, z: scaled vector components
-- - -
-
 ### 🔹 [vec3Length](https://github.com/cborau/cellfoundry/blob/master/ecm_ecm_interaction.cpp)
 **Type:** `helper`  
 **Source:** [Open ecm_ecm_interaction.cpp](https://github.com/cborau/cellfoundry/blob/master/ecm_ecm_interaction.cpp)
@@ -535,17 +477,6 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
   - x, y, z: vector components
 - ⬆️ **Outputs:**
   - Returns the magnitude of the vector
-- - -
-
-### 🔹 [vec3Normalize](https://github.com/cborau/cellfoundry/blob/master/ecm_ecm_interaction.cpp)
-**Type:** `helper`  
-**Source:** [Open ecm_ecm_interaction.cpp](https://github.com/cborau/cellfoundry/blob/master/ecm_ecm_interaction.cpp)
-
-- 🔸 **Purpose:** Normalize a 3D vector in-place using its length.
-- ⬇️ **Inputs:**
-  - x, y, z: vector components (modified)
-- ⬆️ **Outputs:**
-  - x, y, z: normalized vector components
 - - -
 
 ### 🔹 [getAngleBetweenVec](https://github.com/cborau/cellfoundry/blob/master/ecm_ecm_interaction.cpp)
@@ -564,16 +495,12 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
 **Type:** `agent`  
 **Source:** [Open ecm_ecm_interaction.cpp](https://github.com/cborau/cellfoundry/blob/master/ecm_ecm_interaction.cpp)
 
-- 🔸 **Purpose:** Execute ECM voxel-to-voxel mechanical coupling and multi-species diffusion on the same neighborhood pass.
+- 🔸 **Purpose:** Apply spring and damping forces to the moving ECM grid once per main step.
 - ⬇️ **Inputs:**
-  - Array3D ECM neighborhood messages (positions, velocities, concentrations)
-  - Environment controls for diffusion mode, timestep, and mechanics
+  - Array3D grid neighbors with positions, velocities and spring stiffness
+  - Local damping and ECM_ECM_EQUILIBRIUM_DISTANCE
 - ⬆️ **Outputs:**
-  - Updated ECM mechanical forces (fx, fy, fz)
-  - Updated concentration state C_sp and C_SP_MACRO entries
-- 📝 **Notes:**
-  - Includes the semi-implicit diffusion branch used to prevent unstable Euler
-  - blow-up when diffusion CFL-like conditions are violated.
+  - ECM force components fx, fy and fz
 - - -
 
 ## 📄 ecm_grid_location_data.cpp
@@ -585,7 +512,7 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
 - 🔸 **Purpose:** Publish ECM voxel-centered state into the Array3D message for neighborhood reads.
 - ⬇️ **Inputs:**
   - ECM grid coordinates and linear index
-  - Mechanical and diffusion-related voxel variables
+  - Grid position, velocity, stiffness and saturation concentrations
 - ⬆️ **Outputs:**
   - MessageArray3D entry indexed by (grid_i, grid_j, grid_k)
 - - -
@@ -622,10 +549,10 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
   - MessageSpatial3D: vasc_spatial_location_message (dead flag + C_sp per VASC node)
   - Environment macro property: C_SP_MACRO (shared concentration buffer)
 - ⬆️ **Outputs:**
-  - Updated agent C_sp[N_SPECIES] (so the L1 ECM broadcast reflects VASC influence)
-  - Updated C_SP_MACRO[species][grid_lin_id] (so L4 ecm_Csp_update preserves the floor)
+  - Updated agent C_sp[N_SPECIES] and cached floors for active diffusion
+  - Updated C_SP_MACRO[species][grid_lin_id] (for vascular recruitment)
 - 📝 **Notes:**
-  - Must run after vasc_spatial_location_data and before the L1 ECM broadcast.
+  - Must run after vasc_spatial_location_data before recruitment and transport.
   - Each ECM agent writes only to its own grid_lin_id slot, so no write conflicts.
 - - -
 
@@ -983,6 +910,41 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
   - MessageSpatial3D record for nearby agent queries
 - - -
 
+## 📄 multiscale_cell_account.cpp
+
+### 🔹 [multiscale_cell_account](https://github.com/cborau/cellfoundry/blob/master/multiscale_cell_account.cpp)
+**Type:** `agent`  
+**Source:** [Open multiscale_cell_account.cpp](https://github.com/cborau/cellfoundry/blob/master/multiscale_cell_account.cpp)
+
+- 🔸 **Purpose:** Integrate net uptake using the voxel's mean end-of-substep concentration.
+- ⬇️ **Inputs:**
+  - Committed C_SP_MACRO and EXCHANGE_OFFSET from the diffusion substeps
+  - CELL exchange_voxel, exchange_source, exchange_loss, radius, M_sp and k_reaction
+  - TIME_STEP and DE_NOVO_PRODUCTION
+- ⬆️ **Outputs:**
+  - Updated CELL amounts M_sp, concentrations C_sp and exchange_error
+- 📝 **Notes:**
+  - Only the cell itself updates its pool. Intracellular reactions run once per main step.
+- - -
+
+## 📄 multiscale_cell_exchange.cpp
+
+### 🔹 [multiscale_cell_exchange](https://github.com/cborau/cellfoundry/blob/master/multiscale_cell_exchange.cpp)
+**Type:** `agent`  
+**Source:** [Open multiscale_cell_exchange.cpp](https://github.com/cborau/cellfoundry/blob/master/multiscale_cell_exchange.cpp)
+
+- 🔸 **Purpose:** Add each live cell's production and consumption coefficients to its nearest ECM node.
+- ⬇️ **Inputs:**
+  - CELL position, radius, dead flag, M_sp and metabolic rates
+  - MessageArray3D with grid_lin_id and C_sp_sat
+  - TIME_STEP, ECM_VOXEL_VOLUME, ECM_AGENTS_PER_DIR, COORDS_BOUNDARIES and DE_NOVO_PRODUCTION
+- ⬆️ **Outputs:**
+  - Atomic sums in C_SP_MACRO (source) and EXCHANGE_LOSS (linear loss)
+  - CELL exchange_voxel, exchange_source, exchange_loss and exchange_error
+- 📝 **Notes:**
+  - The same coefficients serve both the field update and per-cell accounting.
+- - -
+
 ## 📄 multiscale_ecm_diffusion_commit.cpp
 
 ### 🔹 [multiscale_ecm_diffusion_commit](https://github.com/cborau/cellfoundry/blob/master/multiscale_ecm_diffusion_commit.cpp)
@@ -995,8 +957,7 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
 - ⬆️ **Outputs:**
   - C_SP_MACRO updated for every species at this agent's grid position
 - 📝 **Notes:**
-  - Runs once per main timestep. This is the reverse direction to
-  - ecm_Csp_update, which imports cellular exchange from C_SP_MACRO into C_sp.
+  - Runs once per main timestep and restores the concentration buffer before CELL accounting.
 - - -
 
 ## 📄 multiscale_ecm_diffusion_output.cpp
@@ -1010,7 +971,7 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
   - Agent grid_i, grid_j, grid_k and spatial position x, y, z
   - Agent concentration C_sp and local diffusion coefficient D_sp
 - ⬆️ **Outputs:**
-  - One MessageArray3D entry per ECM grid position
+  - One MessageArray3D entry per node for active species, with D_sp only on heterogeneous grids
 - 📝 **Notes:**
   - Run before each diffusion update so all agents read the same previous
   - concentration snapshot. Mechanical variables are published separately
@@ -1023,18 +984,19 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
 **Type:** `agent`  
 **Source:** [Open multiscale_ecm_diffusion_prepare.cpp](https://github.com/cborau/cellfoundry/blob/master/multiscale_ecm_diffusion_prepare.cpp)
 
-- 🔸 **Purpose:** Cache boundary concentrations for the upcoming diffusion substeps and restore imposed concentrations after the main cellular exchange step.
+- 🔸 **Purpose:** Restore imposed concentrations and prepare the upcoming diffusion substeps.
 - ⬇️ **Inputs:**
   - Agent x, y, z, C_sp and diffusion_vascular_floor
   - COORDS_BOUNDARIES and ECM_BOUNDARY_INTERACTION_RADIUS
-  - BOUNDARY_CONC_INIT_MULTI and BOUNDARY_CONC_FIXED_MULTI macro properties
+  - BOUNDARY_CONC_INIT_MULTI and BOUNDARY_CONC_FIXED_MULTI, six face values per species
 - ⬆️ **Outputs:**
   - Agent diffusion_boundary: prescribed concentration, or -1 if unconstrained
   - Agent C_sp with vascular floors and prescribed boundary values applied
+  - Zeroed exchange buffers when INCLUDE_CELLS is enabled
 - 📝 **Notes:**
   - Boundary geometry and sources remain fixed during a diffusion submodel.
   - Cache them once per main timestep. At intersecting faces the maximum
-  - prescribed concentration wins, matching ecm_boundary_concentration_conditions.
+  - prescribed concentration wins.
 - - -
 
 ## 📄 multiscale_ecm_diffusion_step.cpp
@@ -1043,22 +1005,23 @@ Generated automatically from Doxygen-style docblocks in `.cpp` files.
 **Type:** `agent`  
 **Source:** [Open multiscale_ecm_diffusion_step.cpp](https://github.com/cborau/cellfoundry/blob/master/multiscale_ecm_diffusion_step.cpp)
 
-- 🔸 **Purpose:** Advance the selected species by one fixed explicit diffusion timestep, followed by first-order degradation and prescribed concentration constraints.
+- 🔸 **Purpose:** Advance the selected species by one fixed explicit diffusion timestep, followed by first-order degradation, optional implicit CELL exchange and prescribed concentration constraints.
 - ⬇️ **Inputs:**
-  - MessageArray3D: previous substep's ECM positions, C_sp and D_sp
+  - MessageArray3D: previous substep's ECM positions, C_sp and local D_sp on heterogeneous grids
   - Agent position, grid indices, C_sp, D_sp and cached concentration constraints
   - DIFFUSION_ACTIVE_SPECIES, TIME_STEP_DIFFUSION and ECM_AGENTS_PER_DIR
   - HETEROGENEOUS_DIFFUSION, DIFFUSION_COEFF_MULTI, ECM_DEGRADATION_RATE_MULTI
   - DIFFUSION_CFL_SAFETY
+  - Optional aggregate source in C_SP_MACRO and linear loss in EXCHANGE_LOSS
+  - Planned substeps, residual check interval and tolerances
 - ⬆️ **Outputs:**
   - Updated agent C_sp for the active species only
   - diffusion_error: 0 = valid, 1 = invalid data, 2 = unsafe fixed timestep
+  - Optional EXCHANGE_OFFSET for cell accounting and flags for early exit
 - 📝 **Notes:**
-  - The same ordinary C++ function is registered in the parent and submodels.
-  - Each model's environment selects its species; no source-code placeholders
-  - or per-group C++ function names are needed. Missing grid neighbors have
+  - A submodel advances all species on the same clock. Missing grid neighbors have
   - zero flux. Symmetric pair coefficients conserve equal-reference-volume
-  - mass in the absence of degradation and imposed concentrations.
+  - mass in the absence of exchange, degradation and imposed concentrations.
 - - -
 
 ## 📄 multiscale_ecm_velocity_output.cpp

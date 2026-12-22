@@ -7,7 +7,10 @@
 > current hooks, structural-parameter constraints and full schedule ownership,
 > use the [variants tutorial](../../docs/auto/wiki/Tutorial-Model-Variants.md)
 > and the variant's `__init__.py` and `runtime.py`. The core no longer uses
-> `INCLUDE_RG_VARIABLES` or `configure_globals`.
+> `INCLUDE_RG_VARIABLES` or `configure_globals`. The metabolism override and
+> layer sequence in this historical plan have also been superseded. See the
+> [current RG schedule](radial_glia_variant_logic.md) and
+> [shared exchange equations](../../docs/auto/wiki/Tutorial-Multiscale-Diffusion.md#shared-voxel-exchange).
 
 ---
 

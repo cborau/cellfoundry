@@ -137,7 +137,7 @@ whole-population transitions.
 
 - **Species index**: 2 (out of N_SPECIES = 3)
 - **Produced by**: NEP (half rate) and RG (full rate) cells
-- **Secreted into**: the nearest ECM voxel each step (via `cell_ecm_interaction_metabolism`)
+- **Secreted into** the nearest ECM voxel through the shared production and uptake calculation.
 - **Diffuses** through the ECM grid (D = 0.03 µm²/s for sp2; D = 0.1 µm²/s for sp0/sp1)
 - **Degraded** with first-order rate λ = 4×10⁻⁵ s⁻¹ (half-life ~4.8 h)
 - **Diffusion length** L = sqrt(D/λ) = sqrt(0.03/4e-5) ≈ **27 µm** (~2.7 cell radii)
@@ -298,12 +298,10 @@ One time step runs the following layers in order:
 | Layer | Function | Key output |
 |---|---|---|
 | L1 | `cell_spatial_location_data` | Each cell broadcasts position, type, apical vector |
-| L2 | `ecm_boundary_concentration_conditions` | Pin boundary ECM voxels to Dirichlet values |
-| L3 | `cell_ecm_interaction_metabolism` | Cell <-> ECM: O2/nutrient uptake, sp2 secretion |
-| L3b | `cell_rg_differentiation` | Update rg_commit ODE, switch cell_type, update k_production |
-| L4 | `ecm_Csp_update` | Apply sp2 from cells into ECM macro-property |
-| L5 | `ecm_ecm_interaction` | Diffuse all species through ECM (+ ECM mechanical forces) |
-| L6 | `ecm_boundary_concentration_conditions` | Enforce boundaries again after diffusion |
+| L2 | `cell_cycle` | When division is enabled, newborn cells participate in exchange immediately |
+| L3 | `ecm_ecm_interaction` | Compute grid forces for moving boundaries |
+| L5 | `ctx.add_multiscale_diffusion_layers()` | Combine cell rates, advance diffusion and update intracellular amounts |
+| L6 | `cell_rg_differentiation` | Read the committed field, advance commitment and set production rates for the next interval |
 | L6b | `cell_rg_polarity_update` | Update apical vector from local RG-centroid lumen cue + intrinsic z-bias |
 | L7 | `cell_cell_interaction` | Compute adhesion/repulsion forces -> cc_dvx/y/z |
 | L8 | `cell_move` (RG override) | Apply all forces, substrate spring, apical bias, advance |
@@ -350,9 +348,9 @@ One time step runs the following layers in order:
 | `variants/radial_glia/cell_rg_polarity_update.cpp` | Apical vector update (RG-only local centroid lumen cue + intrinsic z-bias) |
 | `variants/radial_glia/cell_move.cpp` | RG override: substrate spring, apical bias force, anchor point update |
 | `variants/radial_glia/cell_cell_interaction.cpp` | RG override: type-pair adhesion matrix + epithelialization boost |
-| `cell_ecm_interaction_metabolism.cpp` (root) | sp2 secretion into nearest ECM voxel |
-| `ecm_ecm_interaction.cpp` (root) | sp2 diffusion; zero-flux ghost cells for Neumann boundaries |
-| `ecm_boundary_concentration_conditions.cpp` (root) | Dirichlet pinning (value >= 0) / zero-flux marker (-1) |
+| `multiscale_cell_exchange.cpp` and `multiscale_cell_account.cpp` | Collect rates by voxel and credit cells for the full main interval |
+| `multiscale_ecm_diffusion_step.cpp` | Advance species with diffusion, decay and cellular exchange |
+| `multiscale_ecm_diffusion_prepare.cpp` | Cache prescribed faces. A value of −1 leaves a face unprescribed |
 | `optimizer/optuna_config_radial_glia.yaml` | NSGA-II search space and objective definitions |
 | `optimizer/objectives.py` | Objective function implementations |
 | `optimizer/reference_data/` | Target CSV files for each metric |

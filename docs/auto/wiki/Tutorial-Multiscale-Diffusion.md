@@ -1,6 +1,6 @@
 # Tutorial: Multiscale Diffusion
 
-Use multiscale diffusion when chemical species need smaller timesteps than cell movement, metabolism or other processes. CellFoundry advances the main model once per `TIME_STEP` and can take several smaller diffusion steps within that interval.
+Set `INCLUDE_DIFFUSION` to `true` to advance extracellular concentrations. CellFoundry computes a stable timestep for each species from the grid and diffusivity. Cells contribute production and consumption rates once per `TIME_STEP`. Each diffusion substep applies those rates to the current field.
 
 In this tutorial you will:
 
@@ -10,7 +10,9 @@ In this tutorial you will:
 4. Enable diagnostic output and optionally add vascular sources.
 5. Compare saved concentrations with numerical reference solutions.
 
-An **ECM agent** represents a point in the extracellular matrix grid and stores local species concentrations. A **substep** is one diffusion update. A **submodel** runs a group of species through its substeps before control returns to the main model. Species indices start at zero.
+An **ECM agent** is a diffusion node. Mechanical links let this grid move with the domain. **FNODE agents** represent the fibre network that interacts mechanically with cells. A **substep** is one diffusion update. A **submodel** advances a group of species before control returns to the main model. Species indices start at zero.
+
+For a short run on the checked-in grid, start with [shared voxel exchange](#shared-voxel-exchange). The small validation grids in section 8 also run without editing the model.
 
 ## 1. Before you start
 
@@ -42,10 +44,10 @@ Grid dimensions and species counts affect array sizes in Python and C++. Set str
 After changing the grid, check the corresponding constants:
 
 ```powershell
-python check_hard_coded_values.py --exclude-variants
+python check_hard_coded_values.py --no-recursive --scan-root . --fail-on-mismatch
 ```
 
-The checker reads literal settings in `model.py`, reports mismatches and offers to update them. The automatic check during startup scans files directly in the model folder and the selected variant folder, when a variant is active. `--fail-on-mismatch` checks without modifying files or prompting and exits nonzero on mismatches. `--fix` explicitly authorizes repairs without prompting. JSON override runs and optimizer trials use read-only checking and stop on failure; optimization also checks before launching trials.
+The checker reads literal settings in `model.py`. The command above checks the core files without changing them. Add `--scan-root variants/radial_glia` for a radial-glia run, for example. Keeping the scan nonrecursive avoids including small grids from test fixtures or previous benchmarks. The model checks the core and selected variant automatically at startup. JSON override runs and optimizer trials stop on mismatches. Use `--fix` in place of `--fail-on-mismatch` to update the selected C++ literals after reviewing the report.
 
 If you change `N_SPECIES` or `N_CELL_TYPES`, follow [Tutorial: Useful Tools](Tutorial-Useful-Tools) to resize the related arrays as well.
 
@@ -96,21 +98,21 @@ The first example uses:
 }
 ```
 
-Each entry in `TIME_STEP_DIFFUSION` is a **maximum requested timestep**, in seconds. The solver may choose a smaller value to remain stable and to fit an integer number of substeps into the main interval.
+Leave `TIME_STEP_DIFFUSION` at `null` to use the stability bound alone. To resolve faster processes such as local uptake, supply a list with one maximum timestep in seconds per species. The solver rounds the substep count up to fit an integer number of steps into the main interval.
 
 On the 10 µm grid, the plan is:
 
-| Species | Requested maximum | Substeps per main step | Effective timestep | Execution |
-|---|---:|---:|---:|---|
-| 0 | 0.05 s | 40 | 0.05 s | Submodel |
-| 1 | 0.3 s | 7 | 2/7 ≈ 0.285714 s | Submodel |
-| 2 | 2 s | 1 | 2 s | Main model |
+| Species | Requested maximum | Substeps per main step | Effective timestep |
+|---|---:|---:|---:|
+| 0 | 0.05 s | 40 | 0.05 s |
+| 1 | 0.3 s | 7 | 2/7 ≈ 0.285714 s |
+| 2 | 2 s | 1 | 2 s |
 
 Seven steps of 0.3 seconds would exceed the 2-second interval. Seven steps of `2/7` seconds cover it exactly.
 
-Species with the same substep count share a diffusion group. A group uses a submodel when it needs more than one substep. Counts and effective timesteps are fixed at startup for the entire run.
+Species with the same substep count and stopping policy share one submodel, including groups that need only one step. The planner sets each group's budget and substep duration at startup. By default, groups with more than 100 substeps check for [early exit](#early-exit-and-cell-accounting) every 100 substeps.
 
-Cell metabolism, movement and vascular updates occur once per main step. Choosing a smaller diffusion timestep does not increase their update frequency.
+Movement, intracellular reactions and vascular updates occur once per main step. Every substep includes extracellular production and uptake when cells are present.
 
 ### Parameter reference
 
@@ -118,15 +120,19 @@ Cell metabolism, movement and vascular updates occur once per main step. Choosin
 |---|---|
 | `INCLUDE_DIFFUSION` | Enables species transport. |
 | `TIME_STEP` | Main interval in seconds; choose it to resolve metabolism, movement and other main-model processes. |
-| `TIME_STEP_DIFFUSION` | One positive maximum timestep per species, each no greater than `TIME_STEP`. JSON `null` selects single-clock diffusion; Python uses `None`. |
+| `TIME_STEP_DIFFUSION` | Optional per-species maximum timesteps. Each must lie in `(0, TIME_STEP]`. The default `null` (`None` in Python) uses the CFL bound alone. |
 | `DIFFUSION_COEFF_MULTI` | Nonnegative species diffusivities in µm²/s. |
 | `ECM_DEGRADATION_RATE_MULTI` | Nonnegative first-order degradation rates in s⁻¹; zero disables degradation. |
 | `HETEROGENEOUS_DIFFUSION` | Uses the local ECM agent values `D_sp` for spatially varying diffusivity. |
 | `DIFFUSION_MIN_SPACING` | Three positive lower bounds on neighbor spacing in µm, or `null` to estimate them from the domain and prescribed boundary movement. |
 | `DIFFUSION_CFL_SAFETY` | Safety factor for the explicit diffusion stability limit; strictly between 0 and 1. |
 | `DIFFUSION_MAX_SUBSTEPS` | Maximum allowed substeps per group; planning fails if this is exceeded. |
+| `DIFFUSION_EARLY_EXIT` | Default `null` allows convergence checks for every long clock. A list of booleans controls each species. Set `false` for species that must run the full transient. |
+| `DIFFUSION_CHECK_INTERVAL` | Number of substeps between checks, default 100. A budget at or below this number incurs no checks. |
+| `DIFFUSION_REL_TOL` | Relative tolerance on estimated remaining field drift, default `1e-5`. |
+| `DIFFUSION_ABS_TOL` | Absolute tolerance in the concentration units of the fields, default `1e-8`. Choose it for the smallest relevant signal. |
 
-`MULTISCALE_DIFFUSION` is derived from `INCLUDE_DIFFUSION` and `TIME_STEP_DIFFUSION`; you do not need to set it yourself. A species with zero diffusivity can still undergo degradation.
+A species with zero diffusivity can still undergo cellular exchange and degradation. Specify a small enough maximum timestep if you need to resolve the time course of uptake or secretion.
 
 ## 4. Set initial and boundary concentrations
 
@@ -249,9 +255,70 @@ With `DEBUG_PRINTING = true` and `DEBUG_PRINT_INTERVAL = 1`, the model reports e
 [DIFFUSION] main step 1 | t=0..2 s | submodel 0 END | species=[0] | 20 x 0.1 s
 ```
 
-Accompanying lines show `C_sp` at the center ECM point and its +X neighbor. One representative CELL position and intracellular concentration sample is printed per reported main step. START values are sampled after cellular exchange and concentration preparation; END values are sampled after that group's diffusion updates.
+Accompanying lines show `C_sp` at the center ECM point and its +X neighbor. START follows concentration preparation. END follows that group's updates and shows executed/planned counts when early exit is enabled. The CELL sample at START precedes intracellular accounting.
 
 Set `DEBUG_PRINT_INTERVAL` to 5 to report step 1 and every fifth main step. Set it to 0 to disable the submodel probes, or set `DEBUG_PRINTING` to `false` to disable them along with verbose GPU startup/progress messages. Probes copy agent data to the host, so reduce logging for performance measurements.
+
+### Shared voxel exchange
+
+Run the short example directly on the checked-in grid. It uses three 10-second main steps, a stationary cell, a supplied nutrient, a signal produced de novo and a marker secreted from a finite pool. All numbers are illustrative.
+
+```powershell
+python model.py --overrides configs/multiscale_diffusion_exchange.json --result-dir result_files/exchange
+```
+
+This example allows early exit for species 0 and integrates the full transient for species 1 and 2. To isolate the effect of early exit, set `DIFFUSION_EARLY_EXIT` to `[false, false, false]` in a copy and run it in a different result directory. Compare both ECM and CELL concentrations after each main step.
+
+Consider a unit voxel containing one unit of substrate and two unit-volume cells with uptake rates of 1.5 per second. Over one second, separate backward Euler proposals each request 0.6 units from the same initial stock. Atomic additions preserve both requests and would leave −0.2. The joint update leaves 0.25 and credits 0.375 to each cell.
+
+For each species, a live cell adds two coefficients to its nearest ECM node once per main step. Let `V` be the cell volume, `V0` the reference voxel volume, `S` the local saturation concentration, `p` the effective production rate, `u` the consumption rate and `T` the main interval.
+
+```text
+a = V p S                     b = V (p + u)
+A = sum(a) / V0               B = sum(b) / V0
+C* = (C + h diffusion_rate) exp(-h decay_rate)
+C_next = (C* + h A) / (1 + h B)
+```
+
+Here `h` is the planned substep duration. Apply a vascular floor, then any prescribed boundary value. A fixed supply can replenish several voxel inventories during a main interval. Include the supply when checking mass. In a closed system with no decay, reaction or de novo production, compare `sum(V0 C) + sum(M_sp)` before and after the step.
+
+The solver freezes cell positions and rates during the main interval. For finite secretion with positive saturation, it limits `p` to `min(k_production, M_start / (V S T))`. This reserves at most the initial pool, even if the voxel stays empty. This conservative approximation can reduce secretion when uptake refills the pool during that interval. Reduce `TIME_STEP` and check sensitivity where this matters. De novo production uses the full rate.
+
+After transport, each cell receives `T (b C_mean − a)` units. For de novo production, only a positive net uptake increases the pool. The existing intracellular reactions of species 0 and 1 still run once, before division in the default schedule. Dead cells contribute no rates. A negative pool beyond roundoff or a negative reaction result rejects the run.
+
+### Early exit and cell accounting
+
+The planned count `N` determines when convergence checks are worthwhile. A high count alone says nothing about equilibration. At each checkpoint `j < N`, every node of every active species in the group must satisfy the following test for a tolerance-based stop.
+
+```text
+drift = max(|C_next − C|, |discrete increment|)
+(N − j) drift ≤ ABS_TOL + REL_TOL |C|
+transfer = h |A − B C_next|
+if transfer > 0, also require drift ≤ REL_TOL transfer
+```
+
+The discrete increment evaluates the same constrained step before rounding the new field, including diffusion, exponential decay, production and consumption. This guards against misleadingly small individual changes when `h` is tiny.
+
+The second check tests the local balance of supply and demand. In a closed voxel with uptake alone, even a small change in concentration accounts for all the uptake. Holding the field fixed while continuing to credit the cell would create mass. A prescribed supply can instead keep the concentration constant as the cell consumes material. The two checks distinguish those cases. They give no general error guarantee for cell amounts or downstream decisions. Repeat representative runs with early exit disabled.
+
+If the entire float32 field repeats exactly under frozen inputs, further steps would reproduce it exactly. When the analytical increment still exceeds tolerance, the solver counts that exit separately in `roundoff_stops`. A repeat can indicate limited precision. It does not establish physical equilibrium. A changing group that fails the check continues at the original timestep, up to `N`. The CFL check still runs at every executed substep. The next main step starts a fresh solve with updated cells, geometry and sources.
+
+For an exit after `j` substeps, hold the last field over the remaining duration. Use the same rule for cell accounting.
+
+```text
+C_mean = (C_1 + ... + C_j + (N − j) C_j) / N
+offset_1 = 0
+offset_j = offset_(j−1) + ((j−1)/N) (C_(j−1) − C_j)
+C_mean = C_j + offset_j
+```
+
+The offset accumulates only at voxels with a concentration-dependent flux. It avoids keeping a concentration history or subtracting the initial concentration from a nearly depleted voxel. The final commit restores `C_SP_MACRO` before cells read the field. This quasi-steady approximation holds the latest field constant for the remainder of the main interval. It uses the same transient update throughout and performs no independent elliptic solve.
+
+**Memory use**
+
+CELL exchange temporarily reuses `C_SP_MACRO` for `A`. Two additional float32 arrays hold `B` and the offset. Together these require `8 × N_SPECIES × ECM_POPULATION_SIZE` bytes, about 1.40 MiB for 61,206 nodes and three species. Each CELL stores two floats per species, an index and an error flag. Runs without cells skip the exchange buffers. Each group eligible for early exit uses two one-byte flags per node. These counts exclude framework allocations and alignment.
+
+Single-run output reports executed and planned substeps, early exits and the subset of roundoff stops for eligible groups. Saved model configurations include `DIFFUSION_STATISTICS` for every group. Ensemble runs do not report per-run counters.
 
 ## 6. Add vascular sources
 
@@ -292,7 +359,7 @@ substeps[s] = ceil(TIME_STEP / min(requested_dt[s], stability_limit[s]))
 effective_dt[s] = TIME_STEP / substeps[s]
 ```
 
-`D_max` is an upper bound on diffusivity; `h_min` contains the minimum expected neighbor spacing along each grid direction. Zero diffusivity removes the diffusion stability restriction. If lumen is enabled, the bound includes `LUMEN_DIFFUSION_COEFF_MULTI` as well as the base coefficients.
+`D_max` is an upper bound on diffusivity and `h_min` contains the minimum expected spacing along each axis. If no maximum timestep is requested, `requested_dt[s]` equals `TIME_STEP`. Zero diffusivity removes the diffusion stability restriction. The bound also includes `LUMEN_DIFFUSION_COEFF_MULTI` when a lumen is enabled.
 
 ### Static and moving domains
 
@@ -318,9 +385,17 @@ Entries must be positive and cannot exceed the initial spacing. In the first dif
 
 The movement-based estimate assumes uniform compression. Local mechanics can violate that assumption, so the solver checks actual exchange rates during updates. If a fixed timestep becomes unsafe, the run stops with a diagnostic. Investigate the deformation and restart with a suitable spacing bound or timestep; the solver does not adjust its clock during a run.
 
-Stability alone does not establish accuracy. Compare results at smaller diffusion timesteps. If cell exchange or movement changes rapidly, also reduce `TIME_STEP`, because those processes remain on the main clock.
+Stability alone does not establish accuracy. Compare results at smaller diffusion timesteps. If cell behaviour changes rapidly, also reduce `TIME_STEP` because the solver freezes cell rates and positions throughout each main interval.
 
 ## 8. Run numerical validation
+
+The exchange validator runs the GPU kernels on small grids. It checks shared uptake with 2 and 128 cells, depletion, heterogeneous diffusion, secretion, cell reactions, replenishment by fixed faces and vessel floors, early exit and invalid inputs. It also checks a closed voxel with deliberately loose field tolerance. With `--benchmark`, it compares two 600-second intervals against full subcycling and a separate float64 calculation. Three paired runs alternate execution order. Timings include in-step validation and exclude kernel compilation and initial population construction.
+
+```powershell
+python tools/validate_diffusion_exchange.py --benchmark --output result_files/exchange_checks.json
+```
+
+In the benchmark, an 11 × 5 × 5 grid with 20 µm spacing starts at 0.2 with both X faces held at 1. A central 8 µm radius cell consumes at 1 s⁻¹. A diffusivity of 1,700 µm²/s gives 17,000 planned substeps per interval. This is a numerical test. Use your own geometry, rates, decision thresholds and output schedule when evaluating speed and accuracy for an assay.
 
 Start with CPU clock and model-wiring checks:
 
@@ -343,7 +418,8 @@ Successful execution finishes with a JSON report. Failed numerical checks raise 
 | `heterogeneous_no_flux` | Conservation with spatially varying diffusivity and an impermeable sheet |
 | `fnode_crowding` | Fibre-node messages reduce local diffusivity and affect transport |
 | `dirichlet_linear` | A fixed linear concentration profile stays stationary |
-| `fixed_clock_contracted_grid` | A spacing bound controls substeps while source exchange occurs once per main step |
+| `fixed_clock_contracted_grid` | A contracted grid remains stable with a prescribed source pulse once per main step |
+| `automatic_single_step` | A CFL-only clock with one substep agrees with independent double-precision updates over 12 main steps |
 | `small_main_step` | Fast-species agreement when the same diffusion updates run on a smaller main clock |
 | `vascular_floor` | A supplied central concentration is maintained during diffusion and degradation |
 | `initial_boundary_release` | Initial boundary concentrations are released after the first main interval |
@@ -380,30 +456,32 @@ For the smooth validation cases, halving the timestep approximately halves tempo
 
 This section is useful when reading the code or adding diffusion to a custom variant. For variant setup, see [Tutorial: Model Variants](Tutorial-Model-Variants).
 
-Within each main step, the model prepares source and boundary values, performs cellular exchange, and updates local diffusivity. It then advances each diffusion group, commits the resulting concentrations, and completes movement and output. Geometry and source constraints remain fixed during each submodel call.
+Within each main step, the model updates diffusivity and boundary values, collects rates from live cells, advances the groups, restores the concentration buffer and credits each cell. Geometry and source constraints remain fixed during each submodel call.
 
 | Source file | Role |
 |---|---|
+| `multiscale_cell_exchange.cpp` | Adds each cell's production and loss coefficients to its nearest voxel atomically |
+| `multiscale_cell_account.cpp` | Credits each cell from the integrated exposure and performs the parent-step reaction |
 | `multiscale_ecm_diffusion_prepare.cpp` | Caches prescribed concentrations and applies boundary/source constraints before transport |
 | `multiscale_ecm_diffusion_output.cpp` | Publishes the concentration and diffusivity snapshot used by the next substep |
 | `multiscale_ecm_diffusion_step.cpp` | Advances selected species and checks the diffusion stability limit |
 | `multiscale_ecm_diffusion_commit.cpp` | Copies final agent concentrations into the shared buffer used by other processes |
 | `multiscale_ecm_velocity_output.cpp` | Publishes ECM velocity for vascular movement when moving boundaries and vascularization are enabled |
 
-`model.py` defines groups, submodels and layer order. `helper_module.py` validates parameters and plans timesteps. See [C++ Function Reference](Function-Reference) for individual function inputs and outputs.
+`helper_module.py` validates parameters and plans timesteps. `multiscale_diffusion.py` builds the submodels and schedules all diffusion and exchange layers. `model.py` and the variants place this operation within the main step. See [C++ Function Reference](Function-Reference) for kernel inputs and outputs.
 
-Each update exchanges concentration with six axial grid neighbors. A connection uses the harmonic mean of the two local diffusivities and the squared distance between points. Missing neighbors contribute zero flux. First-order degradation is applied with an exponential factor, followed by vascular floors and prescribed boundary concentrations.
+Each update exchanges concentration with six axial grid neighbors. A connection uses the harmonic mean of the two local diffusivities and the squared distance between points. Missing neighbors contribute zero flux. The solver applies exponential degradation, optional implicit cellular exchange, vascular floors and prescribed boundary concentrations in that order.
 
 The combined scheme is first order in time. It uses equal reference voxel volumes; it does not model dilution from changing voxel volumes or provide a general finite-volume treatment of a deformed mesh. Strong deformation needs additional spatial-model validation. Separate species clocks apply to independent diffusion/decay equations; intracellular reactions run through cell metabolism on the main clock.
 
-For a custom layer schedule, call `g['_add_multiscale_diffusion_layers']()` after concentration and diffusivity preparation and before movement, when `g['MULTISCALE_DIFFUSION']` is true. Follow the default schedule's source and message preparation order.
+For a custom schedule, call `ctx.add_multiscale_diffusion_layers()` once before movement when `ctx.config["INCLUDE_DIFFUSION"]` is true. Publish grid and local diffusivity inputs first. Keep other readers of the final field outside the helper. The default schedule performs division after accounting. The radial-glia schedule places division before exchange and differentiation after accounting.
 
 ## 10. Troubleshooting
 
 | Symptom | What to check |
 |---|---|
 | A pause after the Python setup message | GPU compilation/cache loading happens before agent initialization. Enable `DEBUG_PRINTING` for startup and progress messages. |
-| No diffusion submodel runs | Enable `INCLUDE_DIFFUSION` and supply a `TIME_STEP_DIFFUSION` list. A group with one substep runs in the main model. |
+| No diffusion submodel runs | Check `INCLUDE_DIFFUSION` and the custom layer schedule. Even a single update runs in the shared scheduler. |
 | No submodel probe output | Set `DEBUG_PRINTING = true` and `DEBUG_PRINT_INTERVAL` to a positive integer. |
 | Predicted boundaries cross | Check boundary speeds and total duration; every domain width must stay positive. |
 | Fixed diffusion stability bound exceeded | Investigate compression or increased diffusivity, then restart with a smaller timestep or spacing bound. |

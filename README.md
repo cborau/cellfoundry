@@ -10,7 +10,7 @@ The framework integrates interacting cells, extracellular matrix (ECM), fibre ne
 
 Cellfoundry is modular, extensible, and suitable for large-scale parameter studies, digital twin development, and mechanobiology-driven hypothesis testing.
 
-For species-specific diffusion clocks, configuration examples, and a reproducible GPU numerical validation, see [Multiscale diffusion](docs/auto/wiki/Tutorial-Multiscale-Diffusion.md).
+[Multiscale diffusion](docs/auto/wiki/Tutorial-Multiscale-Diffusion.md) combines cell production and consumption in each voxel and applies them throughout diffusion. Long species clocks check for early exit automatically. Try the [three-species example](configs/multiscale_diffusion_exchange.json) on the current grid or run `python tools/validate_diffusion_exchange.py --benchmark` for a small GPU comparison against full subcycling and a float64 reference.
 
 <p align="center">
   <img src="assets/SuppVideo2_Migration_Focad.gif" alt="Cell migration showcase">
