@@ -23,6 +23,45 @@ class DiffusionClockTests(unittest.TestCase):
         groups = plan_diffusion(600.0, [600.0] * 3, [1000, 50, 5], [20, 20, 20])
         self.assertEqual([g.substeps for g in groups], [10000, 500, 50])
 
+    def test_equal_clocks_split_only_when_stopping_policy_can_change_the_count(self):
+        groups = plan_diffusion(2, [0.01, 0.01, 0.01, 0.02, 0.02, 2], [0] * 6, [1] * 3,
+                                early_exit=[True, False, True, True, False, True])
+        self.assertEqual([(g.species, g.substeps, g.early_exit) for g in groups],
+                         [((0, 2), 200, True), ((1,), 200, False), ((3, 4), 100, False), ((5,), 1, False)])
+        self.assertTrue(all(g.dt * g.substeps == 2 for g in groups))
+
+    def test_early_exit_keeps_the_cfl_budget_and_hard_limit(self):
+        group, = plan_diffusion(600, [600], [1700], [20] * 3, early_exit=[True])
+        self.assertTrue(group.early_exit)
+        self.assertEqual(group.substeps, 17000)
+        with self.assertRaisesRegex(ValueError, "more than 1000"):
+            plan_diffusion(600, [600], [1700], [20] * 3, max_substeps=1000, early_exit=[True])
+
+    def test_invalid_stopping_options(self):
+        for value in (True, [], [0], [True, False], "auto"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "EARLY_EXIT"):
+                validate_diffusion_parameters(self.diffusion_config(DIFFUSION_EARLY_EXIT=value))
+        for value in (True, 0, -1, 0.25, 2**31):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "CHECK_INTERVAL"):
+                validate_diffusion_parameters(self.diffusion_config(DIFFUSION_CHECK_INTERVAL=value))
+        for name in ("DIFFUSION_REL_TOL", "DIFFUSION_ABS_TOL"):
+            for value in (math.nan, math.inf, -1.0, False):
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                    validate_diffusion_parameters(self.diffusion_config(**{name: value}))
+
+    def test_aggregated_exchange_validates_its_physical_inputs(self):
+        config = self.diffusion_config(DIFFUSION_AGGREGATE_EXCHANGE=True, INCLUDE_CELLS=True,
+                                       ECM_VOXEL_VOLUME=1.0, DE_NOVO_PRODUCTION=[0],
+                                       INIT_CELL_CONSUMPTION_RATES=[1.0], INIT_CELL_PRODUCTION_RATES=[0.0],
+                                       INIT_CELL_REACTION_RATES=[0.0])
+        validate_diffusion_parameters(config)
+        for key, value in (("DIFFUSION_AGGREGATE_EXCHANGE", 1), ("INCLUDE_CELLS", False),
+                           ("ECM_VOXEL_VOLUME", 0), ("DE_NOVO_PRODUCTION", [2]),
+                           ("INIT_CELL_CONSUMPTION_RATES", [-1.0]),
+                           ("INIT_CELL_PRODUCTION_RATES", [math.nan]), ("INIT_CELL_REACTION_RATES", [])):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                validate_diffusion_parameters({**config, key: value})
+
     def test_anisotropic_cfl_is_sum_of_all_axes(self):
         group, = plan_diffusion(1.0, [1.0], [2], [1, 2, 4])
         limit = 0.9 / (4 * (1 + 1 / 4 + 1 / 16))

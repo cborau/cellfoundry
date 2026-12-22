@@ -2,8 +2,7 @@
  * multiscale_ecm_diffusion_prepare
  *
  * Purpose:
- *   Cache boundary concentrations for the upcoming diffusion substeps and
- *   restore imposed concentrations after the main cellular exchange step.
+ *   Restore imposed concentrations and prepare the upcoming diffusion substeps.
  *
  * Inputs:
  *   - Agent x, y, z, C_sp and diffusion_vascular_floor
@@ -13,6 +12,7 @@
  * Outputs:
  *   - Agent diffusion_boundary: prescribed concentration, or -1 if unconstrained
  *   - Agent C_sp with vascular floors and prescribed boundary values applied
+ *   - Zeroed exchange buffers when DIFFUSION_AGGREGATE_EXCHANGE is enabled
  *
  * Notes:
  *   Boundary geometry and sources remain fixed during a diffusion submodel.
@@ -22,6 +22,8 @@
 FLAMEGPU_AGENT_FUNCTION(multiscale_ecm_diffusion_prepare, flamegpu::MessageNone, flamegpu::MessageNone) {
   // Agent array variables
   const uint8_t N_SPECIES = 3; // WARNING: this variable must be hard coded to have the same value as the one defined in the main python function.
+  const uint32_t ECM_POPULATION_SIZE = 61206;
+  const bool aggregate = FLAMEGPU->environment.getProperty<unsigned int>("DIFFUSION_AGGREGATE_EXCHANGE");
   float C_sp[N_SPECIES] = {};
   for (int i = 0; i < N_SPECIES; i++) {
     C_sp[i] = FLAMEGPU->getVariable<float, N_SPECIES>("C_sp", i);
@@ -60,6 +62,16 @@ FLAMEGPU_AGENT_FUNCTION(multiscale_ecm_diffusion_prepare, flamegpu::MessageNone,
       C_sp[i] = max_conc;
     }
     FLAMEGPU->setVariable<float, N_SPECIES>("C_sp", i, C_sp[i]);
+    if (aggregate) {
+      // One owner per voxel. Reset before, never during, the CELL scatter.
+      const int voxel = FLAMEGPU->getVariable<int>("grid_lin_id");
+      auto source = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("C_SP_MACRO");
+      auto loss = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("EXCHANGE_LOSS");
+      auto offset = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("EXCHANGE_OFFSET");
+      source[i][voxel].exchange(0.0f);
+      loss[i][voxel].exchange(0.0f);
+      offset[i][voxel].exchange(0.0f);
+    }
   }
   return flamegpu::ALIVE;
 }

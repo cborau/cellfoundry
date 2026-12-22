@@ -186,15 +186,21 @@ def configure_layers(ctx):
         model.newLayer("L2_FNODE_Remodel_Apply").addAgentFunction("FNODE", "fnode_apply_remodel_updates")
         model.newLayer("L2_FNODE_Update_Links").addAgentFunction("FNODE", "fnode_update_links")
 
-    # L3: Metabolism & Cell Cycle
-    if INCLUDE_CELLS and INCLUDE_DIFFUSION:
-        model.newLayer("L3_Metabolism").addAgentFunction("CELL", "cell_ecm_interaction_metabolism")
-    if INCLUDE_CELLS and INCLUDE_CELL_CYCLE:
-        model.newLayer("L3_Cell_MaxID_Update").addAgentFunction("CELL", "cell_MaxID_update")
-        model.newLayer("L3_Cell_Cycle").addAgentFunction("CELL", "cell_cycle")
-        if INCLUDE_FOCAL_ADHESIONS:
-            model.newLayer("L3_Cell_Bucket_PostCycle").addAgentFunction("CELL", "cell_bucket_location_data")
-            model.newLayer("L3_FOCAD_PostCycle_Update").addAgentFunction("FOCAD", "focad_post_cycle_update")
+    # A parent must receive its full exchange before division or death.
+    aggregate = config.get("DIFFUSION_AGGREGATE_EXCHANGE", False)
+
+    def add_cell_cycle_layers():
+        if INCLUDE_CELLS and INCLUDE_CELL_CYCLE:
+            model.newLayer("L3_Cell_MaxID_Update").addAgentFunction("CELL", "cell_MaxID_update")
+            model.newLayer("L3_Cell_Cycle").addAgentFunction("CELL", "cell_cycle")
+            if INCLUDE_FOCAL_ADHESIONS:
+                model.newLayer("L3_Cell_Bucket_PostCycle").addAgentFunction("CELL", "cell_bucket_location_data")
+                model.newLayer("L3_FOCAD_PostCycle_Update").addAgentFunction("FOCAD", "focad_post_cycle_update")
+
+    if not aggregate:
+        if INCLUDE_CELLS and INCLUDE_DIFFUSION:
+            model.newLayer("L3_Metabolism").addAgentFunction("CELL", "cell_ecm_interaction_metabolism")
+        add_cell_cycle_layers()
     if INCLUDE_DIFFUSION:
         # L4_ECM_Csp_Update
         model.newLayer("L4_ECM_Csp_Update").addAgentFunction("ECM", "ecm_Csp_update")
@@ -208,6 +214,8 @@ def configure_layers(ctx):
         model.newLayer("L5_Diffusion").addAgentFunction("ECM", "ecm_ecm_interaction")
     if MULTISCALE_DIFFUSION:
         ctx.add_multiscale_diffusion_layers()
+    if aggregate:
+        add_cell_cycle_layers()
     if INCLUDE_DIFFUSION:
         # L6_Diffusion_Boundary (called twice to ensure concentration at boundaries is properly shown visually)
         model.newLayer("L6_Diffusion_Boundary").addAgentFunction("ECM", "ecm_boundary_concentration_conditions")

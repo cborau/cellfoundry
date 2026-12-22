@@ -212,6 +212,11 @@ TIME_STEP_DIFFUSION = None  # [s] per-species maximum dt, e.g. [0.01, 0.1, 1.0].
 DIFFUSION_MIN_SPACING = None  # [um] optional minimum neighbor distances for the run; None estimates them from boundary speeds and duration.
 DIFFUSION_CFL_SAFETY = 0.9  # explicit diffusion uses at most this fraction of its positivity limit
 DIFFUSION_MAX_SUBSTEPS = 1000000  # fail clearly if an explicit species becomes impractically expensive
+DIFFUSION_AGGREGATE_EXCHANGE = False  # scatter CELL rates once, apply them at every diffusion substep
+DIFFUSION_EARLY_EXIT = None  # optional booleans per species, e.g. [True, False, False]
+DIFFUSION_CHECK_INTERVAL = 100  # substeps between residual checks for opted-in species
+DIFFUSION_REL_TOL = 1e-5  # relative tolerance on estimated remaining field drift
+DIFFUSION_ABS_TOL = 1e-8  # absolute tolerance in concentration units
 ECM_DEGRADATION_RATE_MULTI = [0.0, 0.0, 0.0]  # first-order ECM degradation (or decay) [1/s] per species (0 = no degradation)
 BOUNDARY_CONC_INIT_MULTI = [[2.5, 2.5, 2.5, 2.5, 2.5, 2.5],
                             [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -666,13 +671,16 @@ else:
 UNSTABLE_DIFFUSION = False
 MULTISCALE_DIFFUSION = INCLUDE_DIFFUSION and TIME_STEP_DIFFUSION is not None
 DIFFUSION_GROUPS = ()
+if not MULTISCALE_DIFFUSION and (DIFFUSION_AGGREGATE_EXCHANGE or DIFFUSION_EARLY_EXIT is not None):
+    raise ValueError("Aggregated exchange and early exit require INCLUDE_DIFFUSION and TIME_STEP_DIFFUSION")
 if MULTISCALE_DIFFUSION:
     DIFFUSION_GROUPS = validate_diffusion_parameters(globals())
     DIFFUSION_MIN_SPACING_EFFECTIVE = (list(DIFFUSION_MIN_SPACING) if DIFFUSION_MIN_SPACING is not None
                                        else expected_min_diffusion_spacing(globals()))
     print(f"Diffusion minimum spacing for fixed clocks: {DIFFUSION_MIN_SPACING_EFFECTIVE} um")
     for group in DIFFUSION_GROUPS:
-        print(f"Diffusion species {group.species}: {group.substeps} substeps x {group.dt:g} s per {TIME_STEP:g} s main step")
+        print(f"Diffusion species {group.species}: {group.substeps} substeps x {group.dt:g} s per {TIME_STEP:g} s main step"
+              + (" (early exit enabled)" if group.early_exit else ""))
 # Check diffusion parameters
 if INCLUDE_DIFFUSION and not MULTISCALE_DIFFUSION:
     if (len(DIFFUSION_COEFF_MULTI) != N_SPECIES) or (len(BOUNDARY_CONC_INIT_MULTI) != N_SPECIES) or (
@@ -801,8 +809,8 @@ class CheckDiffusionStability(pyflamegpu.HostFunction):
     def run(self, api):
         error = api.agent("ECM").maxUInt("diffusion_error")
         if error == 1:
-            reject_trial("Multiscale diffusion encountered a non-finite concentration, "
-                             "invalid diffusion coefficient, or zero/invalid neighbor distance")
+            reject_trial("Multiscale diffusion encountered a non-finite concentration, negative "
+                         "aggregated exchange result, invalid diffusion coefficient, or invalid neighbor distance")
         if error == 2:
             reject_trial("Multiscale diffusion exceeded the fixed CFL bound. "
                              "Choose a smaller DIFFUSION_MIN_SPACING or TIME_STEP_DIFFUSION "
@@ -812,7 +820,7 @@ class CheckDiffusionStability(pyflamegpu.HostFunction):
 class DiffusionSubmodelDebug(pyflamegpu.HostFunction):
     """Report submodel calls and two ECM probes without logging every substep."""
 
-    def __init__(self, group_index, group, phase, dimensions, interval, time_step, log_cell=False):
+    def __init__(self, group_index, group, phase, dimensions, interval, time_step, log_cell=False, condition=None):
         super().__init__()
         self.group_index = group_index
         self.group = group
@@ -820,6 +828,7 @@ class DiffusionSubmodelDebug(pyflamegpu.HostFunction):
         self.interval = interval
         self.time_step = time_step
         self.log_cell = log_cell
+        self.condition = condition
         center = tuple(n // 2 for n in dimensions)
         neighbor = (min(center[0] + 1, dimensions[0] - 1), center[1], center[2])
         self.probes = {center: "center", neighbor: "+x neighbor"}
@@ -828,9 +837,12 @@ class DiffusionSubmodelDebug(pyflamegpu.HostFunction):
         step = api.getStepCounter() + 1
         if step != 1 and step % self.interval != 0:
             return
+        count = str(self.group.substeps)
+        if self.group.early_exit and self.condition is not None:
+            count = f"{self.condition.last_count}/{self.group.substeps}"
         print(f"[DIFFUSION] main step {step} | t={(step - 1) * self.time_step:g}.."
               f"{step * self.time_step:g} s | submodel {self.group_index} {self.phase} | "
-              f"species={list(self.group.species)} | {self.group.substeps} x {self.group.dt:g} s")
+              f"species={list(self.group.species)} | {count} x {self.group.dt:g} s")
         for item in api.agent("ECM").getPopulationData():
             grid = tuple(item.getVariableUInt8(f"grid_{axis}") for axis in "ijk")
             if grid in self.probes:
@@ -845,12 +857,28 @@ class DiffusionSubmodelDebug(pyflamegpu.HostFunction):
                 break  # One representative cell is enough for a debug sample.
 
 
-class ExitAfterDiffusionSubsteps(pyflamegpu.HostCondition):
-    """Validate each substep and exit after the fixed count planned at startup."""
+class CheckCellExchange(pyflamegpu.HostFunction):
+    """Reject invalid inputs before transport and failed accounting before division."""
 
-    def __init__(self, substeps):
+    def run(self, api):
+        error = api.agent("CELL").maxUInt8("exchange_error")
+        if error:
+            reasons = {1: "check radius, position and voxel geometry",
+                       2: "check rates, saturation and intracellular amounts",
+                       3: "non-finite transfer or overdrawn intracellular pool",
+                       4: "invalid intracellular reaction result, check TIME_STEP * k_reaction"}
+            reject_trial(f"Invalid aggregated CELL exchange: {reasons[error]}")
+
+
+class ExitAfterDiffusionSubsteps(pyflamegpu.HostCondition):
+    """Always enforce CFL. Only explicitly opted-in groups can finish early."""
+
+    def __init__(self, substeps, check_interval=0):
         super().__init__()
         self.substeps = substeps
+        self.check_interval = check_interval
+        self.calls = self.executed = self.early_exits = self.last_count = 0
+        self.roundoff_stops = 0
         self.stability_check = CheckDiffusionStability()
 
     def run(self, api):
@@ -858,7 +886,20 @@ class ExitAfterDiffusionSubsteps(pyflamegpu.HostCondition):
         # FLAMEGPU evaluates this before incrementing the local step counter.
         # The counter resets each time the parent invokes this submodel.
         completed_substeps = api.getStepCounter() + 1
-        return pyflamegpu.EXIT if completed_substeps >= self.substeps else pyflamegpu.CONTINUE
+        if completed_substeps < self.substeps:
+            if not self.check_interval or completed_substeps % self.check_interval:
+                return pyflamegpu.CONTINUE
+            if api.agent("ECM").maxUInt8("diffusion_pending"):
+                if api.agent("ECM").maxUInt8("diffusion_changed"):
+                    return pyflamegpu.CONTINUE
+                # All inputs except C are frozen. An identical float32 field
+                # will repeat exactly, even if the analytic residual persists.
+                self.roundoff_stops += 1
+            self.early_exits += 1
+        self.calls += 1
+        self.last_count = completed_substeps
+        self.executed += completed_substeps
+        return pyflamegpu.EXIT
 
 
 def _new_diffusion_message(model, size, dimensions):
@@ -885,6 +926,32 @@ def _register_multiscale_diffusion(model, ns):
     env = model.Environment()
     agent = model.Agent("ECM")
     _new_diffusion_message(model, size, dimensions)
+    aggregate = ns.get("DIFFUSION_AGGREGATE_EXCHANGE", False)
+    check_interval = ns.get("DIFFUSION_CHECK_INTERVAL", 100)
+    # C_SP_MACRO temporarily holds the source. Commit restores the final
+    # concentration before cells read their time-averaged exposure.
+    exchange_buffers = ("EXCHANGE_LOSS", "EXCHANGE_OFFSET")
+    exchange_check = None
+    if aggregate:
+        for name in exchange_buffers:
+            env.newMacroPropertyFloat(name, size, ns["ECM_POPULATION_SIZE"])
+        cell = model.Agent("CELL")
+        cell.newVariableUInt8("exchange_error", 0)
+        cell.newVariableInt("exchange_voxel", -1)
+        cell.newVariableArrayFloat("exchange_source", size)
+        cell.newVariableArrayFloat("exchange_loss", size)
+        cell.newRTCFunctionFile("multiscale_cell_exchange", "multiscale_cell_exchange.cpp").setMessageInput("ecm_grid_location_message")
+        cell.newRTCFunctionFile("multiscale_cell_account", "multiscale_cell_account.cpp")
+        exchange_check = CheckCellExchange()
+
+    def solver_options(environment, count, early):
+        environment.newPropertyUInt("DIFFUSION_AGGREGATE_EXCHANGE", int(aggregate))
+        environment.newPropertyUInt("DIFFUSION_SUBSTEPS", count)
+        environment.newPropertyUInt("DIFFUSION_CHECK_INTERVAL", check_interval if early else 0)
+        environment.newPropertyFloat("DIFFUSION_REL_TOL", ns.get("DIFFUSION_REL_TOL", 1e-5))
+        environment.newPropertyFloat("DIFFUSION_ABS_TOL", ns.get("DIFFUSION_ABS_TOL", 1e-8))
+
+    solver_options(env, 1, False)
 
     # Requested timesteps remain in the Python configuration. The environment
     # contains the effective dt = TIME_STEP / substeps used for each species.
@@ -914,6 +981,7 @@ def _register_multiscale_diffusion(model, ns):
 
     nested = [group.substeps > 1 for group in groups]
     submodels = []
+    conditions = {}
     keep_alive = []
     debug_loggers = {}
     debug_interval = int(ns.get("DEBUG_PRINT_INTERVAL", 0))
@@ -924,6 +992,7 @@ def _register_multiscale_diffusion(model, ns):
 
         sub = pyflamegpu.ModelDescription(f"multiscale_diffusion_group_{group_index}")
         sub_env = sub.Environment()
+        solver_options(sub_env, group.substeps, group.early_exit)
         active_species = [int(species in group.species) for species in range(size)]
         # This selector belongs only to this submodel and is NOT mapped to the
         # parent's selector (which enables only the species needing one step).
@@ -936,6 +1005,13 @@ def _register_multiscale_diffusion(model, ns):
         sub_env.newPropertyFloat("DIFFUSION_CFL_SAFETY", ns["DIFFUSION_CFL_SAFETY"])
 
         sub_agent = sub.newAgent("ECM")
+        if aggregate:
+            sub_agent.newVariableInt("grid_lin_id")
+            for name in (*exchange_buffers, "C_SP_MACRO"):
+                sub_env.newMacroPropertyFloat(name, size, ns["ECM_POPULATION_SIZE"])
+        if group.early_exit:
+            sub_agent.newVariableUInt8("diffusion_pending", 0)
+            sub_agent.newVariableUInt8("diffusion_changed", 0)
         for name in ("x", "y", "z"):
             sub_agent.newVariableFloat(name)
         for name in ("grid_i", "grid_j", "grid_k"):
@@ -950,10 +1026,14 @@ def _register_multiscale_diffusion(model, ns):
         sub_agent.newRTCFunctionFile("multiscale_ecm_diffusion_step", "multiscale_ecm_diffusion_step.cpp").setMessageInput("multiscale_ecm_diffusion_message")
         sub.newLayer("Publish_Concentrations").addAgentFunction("ECM", "multiscale_ecm_diffusion_output")
         sub.newLayer("Diffusion_Step").addAgentFunction("ECM", "multiscale_ecm_diffusion_step")
-        condition = ExitAfterDiffusionSubsteps(group.substeps)
+        condition = ExitAfterDiffusionSubsteps(group.substeps, check_interval if group.early_exit else 0)
+        conditions[group_index] = condition
         sub.addExitCondition(condition)
         binding = model.newSubModel(f"multiscale_diffusion_group_{group_index}", sub)
         binding.bindAgent("ECM", "ECM", True, True)
+        if aggregate:
+            for name in (*exchange_buffers, "C_SP_MACRO"):
+                binding.SubEnvironment().mapMacroProperty(name, name)
         for prop in ("TIME_STEP_DIFFUSION", "ECM_AGENTS_PER_DIR", "ECM_DEGRADATION_RATE_MULTI",
                      "HETEROGENEOUS_DIFFUSION", "DIFFUSION_COEFF_MULTI", "DIFFUSION_CFL_SAFETY"):
             binding.SubEnvironment().mapProperty(prop, prop)
@@ -964,13 +1044,14 @@ def _register_multiscale_diffusion(model, ns):
             before = DiffusionSubmodelDebug(group_index, group, "START", dimensions,
                                            debug_interval, ns["TIME_STEP"], log_cell=log_cell)
             after = DiffusionSubmodelDebug(group_index, group, "END", dimensions,
-                                          debug_interval, ns["TIME_STEP"])
+                                          debug_interval, ns["TIME_STEP"], condition=condition)
             debug_loggers[group_index] = (before, after)
             keep_alive.extend((before, after))
 
     stability_check = CheckDiffusionStability()
     keep_alive.append(stability_check)
-    return dict(groups=groups, nested=nested, submodels=submodels,
+    return dict(groups=groups, nested=nested, submodels=submodels, conditions=conditions,
+                exchange_check=exchange_check,
                 stability_check=stability_check, keep_alive=keep_alive, debug_loggers=debug_loggers)
 
 
@@ -1738,8 +1819,6 @@ if INCLUDE_CELLS and (ORGANOID_ASSAY or MONOLAYER_ASSAY) and INCLUDE_LUMEN and H
 if MOVING_BOUNDARIES:
     ECM_agent.newRTCFunctionFile("ecm_move", ecm_move_file)
 
-_DIFFUSION_ENGINE = _register_multiscale_diffusion(model, globals()) if MULTISCALE_DIFFUSION else None
-
 """
   CELL agent
 """
@@ -1832,7 +1911,8 @@ if INCLUDE_CELLS:
         cfr = CELL_agent.newRTCFunctionFile("cell_fnode_remodel", cell_fnode_remodel_file)
         cfr.setMessageInput("fnode_spatial_location_message")
         cfr.setAgentOutput(FNODE_agent)
-    CELL_agent.newRTCFunctionFile("cell_ecm_interaction_metabolism", cell_ecm_interaction_metabolism_file).setMessageInput("ecm_grid_location_message")
+    if not DIFFUSION_AGGREGATE_EXCHANGE:
+        CELL_agent.newRTCFunctionFile("cell_ecm_interaction_metabolism", cell_ecm_interaction_metabolism_file).setMessageInput("ecm_grid_location_message")
     register_cell_rtc(CELL_agent, "cell_move", cell_move_file, INCLUDE_FOCAL_ADHESIONS)
     if (ORGANOID_ASSAY or MONOLAYER_ASSAY) and INCLUDE_LUMEN:
         CELL_agent.newRTCFunctionFile("cell_lumen_interaction", cell_lumen_interaction_file).setMessageInput("lumen_spatial_location_message")
@@ -1884,8 +1964,12 @@ if INCLUDE_CELLS:
         CELL_agent.newRTCFunctionFile("cell_MaxID_update", cell_maxid_update_file)
         ccf = register_cell_rtc(CELL_agent, "cell_cycle", cell_cycle_file, INCLUDE_FOCAL_ADHESIONS)
         ccf.setAgentOutput(CELL_agent)
-        ccf.setAllowAgentDeath(True) 
-        
+        ccf.setAllowAgentDeath(True)
+
+# Exchange extends the CELL schema. Moving VASC agents below also need the
+# multiscale velocity message at the time their movement function is bound.
+_DIFFUSION_ENGINE = _register_multiscale_diffusion(model, globals()) if MULTISCALE_DIFFUSION else None
+
 """
   FOCAD agent
 """
@@ -3013,10 +3097,16 @@ if INCLUDE_FOCAL_ADHESIONS:
 """
 
 def _add_multiscale_diffusion_layers():
-    """Schedule fixed diffusion groups after cellular exchange and D_sp updates."""
+    """Prepare rates once, advance all clocks, commit the field and credit cells."""
     engine = _DIFFUSION_ENGINE
     model.newLayer("L5_Diffusion_Prepare").addAgentFunction("ECM", "multiscale_ecm_diffusion_prepare")
-    model.newLayer("L5_Diffusion_Publish").addAgentFunction("ECM", "multiscale_ecm_diffusion_output")
+    if engine["exchange_check"] is not None:
+        model.newLayer("L5_Exchange_Rates").addAgentFunction("CELL", "multiscale_cell_exchange")
+        model.newLayer("L5_Check_Rates").addHostFunction(engine["exchange_check"])
+    if not all(engine["nested"]):
+        # Nested groups publish their own snapshots. Only a one-step group
+        # needs the parent to broadcast its input.
+        model.newLayer("L5_Diffusion_Publish").addAgentFunction("ECM", "multiscale_ecm_diffusion_output")
     for group_index, group in enumerate(engine["groups"]):
         if group.substeps > 1:
             loggers = engine.get("debug_loggers", {}).get(group_index)
@@ -3031,6 +3121,9 @@ def _add_multiscale_diffusion_layers():
             model.newLayer(f"L5_Diffusion_Group_{group_index}").addAgentFunction("ECM", "multiscale_ecm_diffusion_step")
             model.newLayer("L5_Diffusion_Check").addHostFunction(engine["stability_check"])
     model.newLayer("L5_Diffusion_Commit").addAgentFunction("ECM", "multiscale_ecm_diffusion_commit")
+    if engine["exchange_check"] is not None:
+        model.newLayer("L5_Exchange_Account").addAgentFunction("CELL", "multiscale_cell_account")
+        model.newLayer("L5_Check_Account").addHostFunction(engine["exchange_check"])
 
 
 def _build_default_layers():
@@ -3077,15 +3170,21 @@ def _build_default_layers():
         model.newLayer("L2_FNODE_Remodel_Apply").addAgentFunction("FNODE", "fnode_apply_remodel_updates")
         model.newLayer("L2_FNODE_Update_Links").addAgentFunction("FNODE", "fnode_update_links")
 
-    # L3: Metabolism & Cell Cycle
-    if INCLUDE_CELLS and INCLUDE_DIFFUSION:
-        model.newLayer("L3_Metabolism").addAgentFunction("CELL", "cell_ecm_interaction_metabolism")
-    if INCLUDE_CELLS and INCLUDE_CELL_CYCLE:
-        model.newLayer("L3_Cell_MaxID_Update").addAgentFunction("CELL", "cell_MaxID_update")
-        model.newLayer("L3_Cell_Cycle").addAgentFunction("CELL", "cell_cycle")
-        if INCLUDE_FOCAL_ADHESIONS:
-            model.newLayer("L3_Cell_Bucket_PostCycle").addAgentFunction("CELL", "cell_bucket_location_data")
-            model.newLayer("L3_FOCAD_PostCycle_Update").addAgentFunction("FOCAD", "focad_post_cycle_update")
+    # A parent must receive its full exchange before division or death.
+    aggregate = DIFFUSION_AGGREGATE_EXCHANGE
+
+    def add_cell_cycle_layers():
+        if INCLUDE_CELLS and INCLUDE_CELL_CYCLE:
+            model.newLayer("L3_Cell_MaxID_Update").addAgentFunction("CELL", "cell_MaxID_update")
+            model.newLayer("L3_Cell_Cycle").addAgentFunction("CELL", "cell_cycle")
+            if INCLUDE_FOCAL_ADHESIONS:
+                model.newLayer("L3_Cell_Bucket_PostCycle").addAgentFunction("CELL", "cell_bucket_location_data")
+                model.newLayer("L3_FOCAD_PostCycle_Update").addAgentFunction("FOCAD", "focad_post_cycle_update")
+
+    if not aggregate:
+        if INCLUDE_CELLS and INCLUDE_DIFFUSION:
+            model.newLayer("L3_Metabolism").addAgentFunction("CELL", "cell_ecm_interaction_metabolism")
+        add_cell_cycle_layers()
     if INCLUDE_DIFFUSION:
         # L4_ECM_Csp_Update
         model.newLayer("L4_ECM_Csp_Update").addAgentFunction("ECM", "ecm_Csp_update")
@@ -3099,6 +3198,8 @@ def _build_default_layers():
         model.newLayer("L5_Diffusion").addAgentFunction("ECM", "ecm_ecm_interaction")
     if MULTISCALE_DIFFUSION:
         _add_multiscale_diffusion_layers()
+    if aggregate:
+        add_cell_cycle_layers()
     if INCLUDE_DIFFUSION:
         # L6_Diffusion_Boundary (called twice to ensure concentration at boundaries is properly shown visually)
         model.newLayer("L6_Diffusion_Boundary").addAgentFunction("ECM", "ecm_boundary_concentration_conditions")
@@ -3418,6 +3519,21 @@ else:
           f"Stepping={SIMULATION_TIME:.4f}s ({len(_step_times)} steps), "
           f"ExitFunctions={EXIT_FUNCTIONS_TIME:.4f}s ---")
 print("[DIAG] simulation.simulate() completed")
+if MULTISCALE_DIFFUSION and not ENSEMBLE:
+    MODEL_CONFIG.DIFFUSION_STATISTICS = []
+    for _index, _group in enumerate(DIFFUSION_GROUPS):
+        _condition = _DIFFUSION_ENGINE["conditions"].get(_index)
+        _calls = _condition.calls if _condition else len(_step_times)
+        _executed = _condition.executed if _condition else _calls
+        _planned = _calls * _group.substeps
+        _exits = _condition.early_exits if _condition else 0
+        _roundoff = _condition.roundoff_stops if _condition else 0
+        MODEL_CONFIG.DIFFUSION_STATISTICS.append(dict(
+            species=list(_group.species), planned=_planned, executed=_executed,
+            early_exits=_exits, roundoff_stops=_roundoff))
+        if _group.early_exit:
+            print(f"[DIFFUSION] species={list(_group.species)} executed={_executed}/{_planned} "
+                  f"early_exits={_exits}/{_calls} roundoff_stops={_roundoff}")
 
 
 if pyflamegpu.VISUALISATION and VISUALISATION and not ENSEMBLE:

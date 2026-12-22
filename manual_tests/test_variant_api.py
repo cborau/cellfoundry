@@ -182,8 +182,9 @@ class VariantContracts(unittest.TestCase):
                      INCLUDE_NETWORK_REMODELING=True, INCLUDE_CELL_CYCLE=True,
                      HETEROGENEOUS_DIFFUSION=True, INCLUDE_CELL_CELL_INTERACTION=True,
                      INCLUDE_CELL_FNODE_REPULSION=True)
-        for enabled in (False, True):
+        for enabled, aggregate in ((False, False), (True, False), (True, True)):
             config = {name: value and enabled for name, value in flags.items()}
+            config["DIFFUSION_AGGREGATE_EXCHANGE"] = aggregate
             model = _FakeModel()
             ctx = VariantContext(model, config, ROOT)
             ctx.add_multiscale_diffusion_layers = lambda: model.events.append(

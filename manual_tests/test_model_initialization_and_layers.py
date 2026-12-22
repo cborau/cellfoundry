@@ -67,6 +67,7 @@ def _run_default_layer_builder(**overrides):
         "INCLUDE_VASCULAR_CELL_RECRUITMENT": False,
         "INCLUDE_DIFFUSION": False,
         "MULTISCALE_DIFFUSION": False,
+        "DIFFUSION_AGGREGATE_EXCHANGE": False,
         "MONOLAYER_ASSAY": False,
         "MOVING_BOUNDARIES": False,
         "INCLUDE_CELLS": False,
@@ -135,6 +136,23 @@ def _run_radial_glia_layer_builder(**overrides):
 
 
 class TestECMLayerDependencies(unittest.TestCase):
+    def test_aggregated_exchange_finishes_before_division_and_post_cycle_updates(self):
+        functions = [f for _, _, f in _run_default_layer_builder(
+            INCLUDE_DIFFUSION=True, MULTISCALE_DIFFUSION=True, DIFFUSION_AGGREGATE_EXCHANGE=True,
+            INCLUDE_CELLS=True, INCLUDE_CELL_CYCLE=True, INCLUDE_FOCAL_ADHESIONS=True)]
+        self.assertNotIn("cell_ecm_interaction_metabolism", functions)
+        ordered = ["ecm_Csp_update", "subcycled_diffusion", "cell_MaxID_update", "cell_cycle",
+                   "focad_post_cycle_update", "cell_move"]
+        self.assertEqual([f for f in functions if f in ordered], ordered)
+
+    def test_radial_glia_preserves_before_exchange_birth_and_after_exchange_differentiation(self):
+        functions = [f for _, _, f in _run_radial_glia_layer_builder(
+            INCLUDE_DIFFUSION=True, MULTISCALE_DIFFUSION=True,
+            DIFFUSION_AGGREGATE_EXCHANGE=True, INCLUDE_CELL_CYCLE=True)]
+        self.assertNotIn("cell_ecm_interaction_metabolism", functions)
+        self.assertLess(functions.index("cell_cycle"), functions.index("subcycled_diffusion"))
+        self.assertLess(functions.index("subcycled_diffusion"), functions.index("cell_rg_differentiation"))
+
     def test_multiscale_keeps_cell_and_mechanical_operators_on_parent_clock(self):
         events = _run_default_layer_builder(
             INCLUDE_DIFFUSION=True, MULTISCALE_DIFFUSION=True,
@@ -158,6 +176,10 @@ class TestECMLayerDependencies(unittest.TestCase):
         self.assertLess(functions.index("ecm_Csp_update"), functions.index("subcycled_diffusion"))
 
     def test_multiscale_vascular_motion_uses_distinct_array_message(self):
+        source = MODEL_PATH.read_text(encoding="utf-8")
+        registration = source.index("_DIFFUSION_ENGINE = _register_multiscale_diffusion(")
+        self.assertLess(source.index('model.newAgent("CELL")'), registration)
+        self.assertLess(registration, source.index('VASC_agent.newRTCFunctionFile("vasc_move"'))
         functions = [f for _, _, f in _run_default_layer_builder(
             INCLUDE_DIFFUSION=True, MULTISCALE_DIFFUSION=True,
             MOVING_BOUNDARIES=True, INCLUDE_VASCULARIZATION=True)]

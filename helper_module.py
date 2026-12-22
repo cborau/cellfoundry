@@ -2975,6 +2975,12 @@ class ModelParameterConfig:
         show_plots: bool = None,
         save_data_to_file: bool = None,
         res_path: str = None,
+        # Append new options to preserve existing positional arguments.
+        diffusion_aggregate_exchange: bool = False,
+        diffusion_early_exit: list = None,
+        diffusion_check_interval: int = 100,
+        diffusion_rel_tol: float = 1e-5,
+        diffusion_abs_tol: float = 1e-8,
         **kwargs,
     ):
         self.SAVE_EVERY_N_STEPS = save_every_n_steps
@@ -3049,6 +3055,11 @@ class ModelParameterConfig:
         self.DIFFUSION_MIN_SPACING = diffusion_min_spacing
         self.DIFFUSION_CFL_SAFETY = diffusion_cfl_safety
         self.DIFFUSION_MAX_SUBSTEPS = diffusion_max_substeps
+        self.DIFFUSION_AGGREGATE_EXCHANGE = diffusion_aggregate_exchange
+        self.DIFFUSION_EARLY_EXIT = diffusion_early_exit
+        self.DIFFUSION_CHECK_INTERVAL = diffusion_check_interval
+        self.DIFFUSION_REL_TOL = diffusion_rel_tol
+        self.DIFFUSION_ABS_TOL = diffusion_abs_tol
         self.DIFFUSION_GROUPS = diffusion_groups
         self.BOUNDARY_CONC_INIT_MULTI = boundary_conc_init_multi
         self.BOUNDARY_CONC_FIXED_MULTI = boundary_conc_fixed_multi
@@ -3620,7 +3631,13 @@ def build_model_config_from_namespace(ns: dict) -> ModelParameterConfig:
         diffusion_min_spacing=ns.get("DIFFUSION_MIN_SPACING"),
         diffusion_cfl_safety=ns.get("DIFFUSION_CFL_SAFETY"),
         diffusion_max_substeps=ns.get("DIFFUSION_MAX_SUBSTEPS"),
-        diffusion_groups=[{"species": list(g.species), "substeps": g.substeps, "dt": g.dt}
+        diffusion_aggregate_exchange=ns.get("DIFFUSION_AGGREGATE_EXCHANGE", False),
+        diffusion_early_exit=ns.get("DIFFUSION_EARLY_EXIT"),
+        diffusion_check_interval=ns.get("DIFFUSION_CHECK_INTERVAL", 100),
+        diffusion_rel_tol=ns.get("DIFFUSION_REL_TOL", 1e-5),
+        diffusion_abs_tol=ns.get("DIFFUSION_ABS_TOL", 1e-8),
+        diffusion_groups=[{"species": list(g.species), "substeps": g.substeps, "dt": g.dt,
+                           "early_exit": g.early_exit}
                           for g in ns.get("DIFFUSION_GROUPS", ())],
         boundary_conc_init_multi=ns.get("BOUNDARY_CONC_INIT_MULTI"),
         boundary_conc_fixed_multi=ns.get("BOUNDARY_CONC_FIXED_MULTI"),
@@ -4383,6 +4400,7 @@ class DiffusionGroup:
     species: tuple[int, ...]
     substeps: int
     dt: float
+    early_exit: bool = False
 
 
 def _nonnegative(values, size, name):
@@ -4404,8 +4422,9 @@ def substep_count(interval, limit, maximum=1000000):
 
 
 def plan_diffusion(time_step, time_steps, coefficients, spacing, *,
-                   safety=0.9, max_substeps=1000000, coefficient_upper_bounds=None):
-    """Return groups with identical clocks using the anisotropic 3-D CFL bound.
+                   safety=0.9, max_substeps=1000000, coefficient_upper_bounds=None,
+                   early_exit=None, check_interval=100):
+    """Group identical clocks and stopping policies using the anisotropic 3-D CFL bound.
 
     dt <= safety / (2 D_max sum(1 / h_axis**2)).  The runtime also checks the
     actual edge coefficients after heterogeneous/lumen updates and grid motion.
@@ -4419,6 +4438,13 @@ def plan_diffusion(time_step, time_steps, coefficients, spacing, *,
     size = len(coefficients)
     if not size:
         raise ValueError("At least one diffusing species is required")
+    if early_exit is None:
+        early_exit = [False] * size
+    if (not isinstance(early_exit, (list, tuple)) or len(early_exit) != size
+            or any(not isinstance(flag, bool) for flag in early_exit)):
+        raise ValueError("DIFFUSION_EARLY_EXIT must be None or one boolean per species")
+    if type(check_interval) is not int or not 1 <= check_interval <= 2147483647:
+        raise ValueError("DIFFUSION_CHECK_INTERVAL must be a positive int32")
     _nonnegative(coefficients, size, "DIFFUSION_COEFF_MULTI")
     _nonnegative(time_steps, size, "TIME_STEP_DIFFUSION")
     if any(dt <= 0 or dt > time_step for dt in time_steps):
@@ -4435,9 +4461,11 @@ def plan_diffusion(time_step, time_steps, coefficients, spacing, *,
     for species, (requested, diffusion) in enumerate(zip(time_steps, bounds)):
         stable = safety / (2 * diffusion * inverse_spacing) if diffusion else math.inf
         count = substep_count(time_step, min(requested, stable), max_substeps)
-        groups.setdefault(count, []).append(species)
-    return tuple(DiffusionGroup(tuple(indices), count, time_step / count)
-                 for count, indices in groups.items())
+        # A fixed-clock species must never finish early because a peer opted in.
+        eligible = early_exit[species] and count > check_interval
+        groups.setdefault((count, eligible), []).append(species)
+    return tuple(DiffusionGroup(tuple(indices), count, time_step / count, eligible)
+                 for (count, eligible), indices in groups.items())
 
 
 def expected_min_diffusion_spacing(ns):
@@ -4471,6 +4499,24 @@ def expected_min_diffusion_spacing(ns):
 def validate_diffusion_parameters(ns):
     """Validate after JSON/variant overrides, before constructing GPU schemas."""
     size = ns["N_SPECIES"]
+    if not isinstance(ns.get("DIFFUSION_AGGREGATE_EXCHANGE", False), bool):
+        raise ValueError("DIFFUSION_AGGREGATE_EXCHANGE must be a boolean")
+    for key, default in (("DIFFUSION_REL_TOL", 1e-5), ("DIFFUSION_ABS_TOL", 1e-8)):
+        _nonnegative([ns.get(key, default)], 1, key)
+    if ns.get("DIFFUSION_AGGREGATE_EXCHANGE"):
+        if not ns.get("INCLUDE_CELLS"):
+            raise ValueError("DIFFUSION_AGGREGATE_EXCHANGE requires INCLUDE_CELLS")
+        for key in ("INIT_CELL_CONSUMPTION_RATES", "INIT_CELL_PRODUCTION_RATES",
+                    "INIT_CELL_REACTION_RATES"):
+            _nonnegative(ns[key], size, key)
+        de_novo = ns["DE_NOVO_PRODUCTION"]
+        if (not isinstance(de_novo, (list, tuple)) or len(de_novo) != size
+                or any(not isinstance(v, int) or v not in (0, 1) for v in de_novo)):
+            raise ValueError("DE_NOVO_PRODUCTION must have one 0 or 1 per species")
+        volume = ns["ECM_VOXEL_VOLUME"]
+        if (isinstance(volume, bool) or not isinstance(volume, (int, float))
+                or not math.isfinite(volume) or volume <= 0):
+            raise ValueError("ECM_VOXEL_VOLUME must be positive and finite")
     for name in ("DIFFUSION_COEFF_MULTI", "ECM_DEGRADATION_RATE_MULTI",
                  "INIT_ECM_CONCENTRATION_VALS", "INIT_ECM_SAT_CONCENTRATION_VALS"):
         _nonnegative(ns[name], size, name)
@@ -4502,4 +4548,6 @@ def validate_diffusion_parameters(ns):
                           ns["DIFFUSION_COEFF_MULTI"], spacing,
                           safety=ns["DIFFUSION_CFL_SAFETY"],
                           max_substeps=ns["DIFFUSION_MAX_SUBSTEPS"],
-                          coefficient_upper_bounds=bounds)
+                          coefficient_upper_bounds=bounds,
+                          early_exit=ns.get("DIFFUSION_EARLY_EXIT"),
+                          check_interval=ns.get("DIFFUSION_CHECK_INTERVAL", 100))

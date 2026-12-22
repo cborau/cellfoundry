@@ -314,11 +314,12 @@ def configure_layers(ctx):
         model.newLayer("L2b_Cell_Cycle").addAgentFunction("CELL", "cell_cycle")
 
     # --- L3: Metabolism ---
-    if INCLUDE_CELLS and INCLUDE_DIFFUSION:
+    aggregate = config.get("DIFFUSION_AGGREGATE_EXCHANGE", False)
+    if INCLUDE_CELLS and INCLUDE_DIFFUSION and not aggregate:
         model.newLayer("L3_Metabolism").addAgentFunction("CELL", "cell_ecm_interaction_metabolism")
 
     # --- L3b: RG differentiation (NEW) ---
-    if INCLUDE_CELLS:
+    if INCLUDE_CELLS and not aggregate:
         model.newLayer("L3b_RG_Differentiation").addAgentFunction("CELL", "cell_rg_differentiation")
 
     # --- L4-L6: ECM Csp update, diffusion, boundary ---
@@ -330,6 +331,9 @@ def configure_layers(ctx):
         model.newLayer("L5_Diffusion").addAgentFunction("ECM", "ecm_ecm_interaction")
     if config.get("MULTISCALE_DIFFUSION"):
         ctx.add_multiscale_diffusion_layers()
+    if INCLUDE_CELLS and aggregate:
+        # Differentiation must see the final field, after CELL accounting.
+        model.newLayer("L3b_RG_Differentiation").addAgentFunction("CELL", "cell_rg_differentiation")
     if INCLUDE_DIFFUSION:
         model.newLayer("L6_Diffusion_Boundary").addAgentFunction("ECM", "ecm_boundary_concentration_conditions")
 
