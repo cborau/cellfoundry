@@ -9,7 +9,7 @@
  *   - Agent concentration C_sp and local diffusion coefficient D_sp
  *
  * Outputs:
- *   - One MessageArray3D entry per ECM grid position
+ *   - One MessageArray3D entry per node for active species, with D_sp only on heterogeneous grids
  *
  * Notes:
  *   Run before each diffusion update so all agents read the same previous
@@ -28,11 +28,15 @@ FLAMEGPU_AGENT_FUNCTION(multiscale_ecm_diffusion_output, flamegpu::MessageNone, 
   FLAMEGPU->message_out.setVariable<float>("y", FLAMEGPU->getVariable<float>("y"));
   FLAMEGPU->message_out.setVariable<float>("z", FLAMEGPU->getVariable<float>("z"));
 
+  const bool heterogeneous = FLAMEGPU->environment.getProperty<unsigned int>("HETEROGENEOUS_DIFFUSION");
   for (int i = 0; i < N_SPECIES; i++) {
-    const float agent_C_sp = FLAMEGPU->getVariable<float, N_SPECIES>("C_sp", i);
-    const float agent_D_sp = FLAMEGPU->getVariable<float, N_SPECIES>("D_sp", i);
-    FLAMEGPU->message_out.setVariable<float, N_SPECIES>("C_sp", i, agent_C_sp);
-    FLAMEGPU->message_out.setVariable<float, N_SPECIES>("D_sp", i, agent_D_sp);
+    if (!FLAMEGPU->environment.getProperty<unsigned int>("DIFFUSION_ACTIVE_SPECIES", i)) continue;
+    const float concentration = FLAMEGPU->getVariable<float, N_SPECIES>("C_sp", i);
+    FLAMEGPU->message_out.setVariable<float, N_SPECIES>("C_sp", i, concentration);
+    if (heterogeneous) {
+      const float diffusivity = FLAMEGPU->getVariable<float, N_SPECIES>("D_sp", i);
+      FLAMEGPU->message_out.setVariable<float, N_SPECIES>("D_sp", i, diffusivity);
+    }
   }
   return flamegpu::ALIVE;
 }

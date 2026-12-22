@@ -28,10 +28,11 @@ from pathlib import Path
 sys.path.insert(0, ROOT_PATH)
 import pyflamegpu
 from helper_module import reject_trial
+from multiscale_diffusion import CheckDiffusionStability, CheckCellExchange
 overrides = json.loads(Path(sys.argv[sys.argv.index("--overrides") + 1]).read_text())
 output = Path(sys.argv[sys.argv.index("--result-dir") + 1])
 tree = ast.parse((Path(ROOT_PATH) / "model.py").read_text(encoding="utf-8"))
-definitions = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in ("CheckFNODEStability", "CheckDiffusionStability", "CheckCellExchange")]
+definitions = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "CheckFNODEStability"]
 exec(compile(ast.Module(body=definitions, type_ignores=[]), "model.py", "exec"))
 INCLUDE_FIBRE_NETWORK = True
 ABORT_ON_UNSTABLE_FNODE_MOVE = overrides.get("ABORT_ON_UNSTABLE_FNODE_MOVE", True)

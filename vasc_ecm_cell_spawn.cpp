@@ -58,7 +58,7 @@ FLAMEGPU_AGENT_FUNCTION(vasc_ecm_cell_spawn, flamegpu::MessageNone, flamegpu::Me
     const float Z_POS = FLAMEGPU->environment.getProperty<float>("COORDS_BOUNDARIES", 4);
     const float Z_NEG = FLAMEGPU->environment.getProperty<float>("COORDS_BOUNDARIES", 5);
 
-    // Map VASC position to nearest ECM grid index (same formula as cell_ecm_interaction_metabolism.cpp)
+    // Map VASC position to nearest ECM grid index
     int gi = (int)roundf(((vasc_x - X_NEG) / (X_POS - X_NEG)) * (float)(Nx - 1));
     int gj = (int)roundf(((vasc_y - Y_NEG) / (Y_POS - Y_NEG)) * (float)(Ny - 1));
     int gk = (int)roundf(((vasc_z - Z_NEG) / (Z_POS - Z_NEG)) * (float)(Nz - 1));

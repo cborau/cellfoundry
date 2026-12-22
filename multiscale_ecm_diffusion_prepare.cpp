@@ -7,67 +7,60 @@
  * Inputs:
  *   - Agent x, y, z, C_sp and diffusion_vascular_floor
  *   - COORDS_BOUNDARIES and ECM_BOUNDARY_INTERACTION_RADIUS
- *   - BOUNDARY_CONC_INIT_MULTI and BOUNDARY_CONC_FIXED_MULTI macro properties
+ *   - BOUNDARY_CONC_INIT_MULTI and BOUNDARY_CONC_FIXED_MULTI, six face values per species
  *
  * Outputs:
  *   - Agent diffusion_boundary: prescribed concentration, or -1 if unconstrained
  *   - Agent C_sp with vascular floors and prescribed boundary values applied
- *   - Zeroed exchange buffers when DIFFUSION_AGGREGATE_EXCHANGE is enabled
+ *   - Zeroed exchange buffers when INCLUDE_CELLS is enabled
  *
  * Notes:
  *   Boundary geometry and sources remain fixed during a diffusion submodel.
  *   Cache them once per main timestep. At intersecting faces the maximum
- *   prescribed concentration wins, matching ecm_boundary_concentration_conditions.
+ *   prescribed concentration wins.
  */
 FLAMEGPU_AGENT_FUNCTION(multiscale_ecm_diffusion_prepare, flamegpu::MessageNone, flamegpu::MessageNone) {
   // Agent array variables
   const uint8_t N_SPECIES = 3; // WARNING: this variable must be hard coded to have the same value as the one defined in the main python function.
   const uint32_t ECM_POPULATION_SIZE = 61206;
-  const bool aggregate = FLAMEGPU->environment.getProperty<unsigned int>("DIFFUSION_AGGREGATE_EXCHANGE");
-  float C_sp[N_SPECIES] = {};
-  for (int i = 0; i < N_SPECIES; i++) {
-    C_sp[i] = FLAMEGPU->getVariable<float, N_SPECIES>("C_sp", i);
+  const float x = FLAMEGPU->getVariable<float>("x");
+  const float y = FLAMEGPU->getVariable<float>("y");
+  const float z = FLAMEGPU->getVariable<float>("z");
+  const float radius = FLAMEGPU->environment.getProperty<float>("ECM_BOUNDARY_INTERACTION_RADIUS");
+  const float positions[6] = {x, x, y, y, z, z};
+  bool on_face[6] = {};
+  for (int face = 0; face < 6; face++) {
+    const float boundary = FLAMEGPU->environment.getProperty<float>("COORDS_BOUNDARIES", face);
+    on_face[face] = fabsf(positions[face] - boundary) < radius;
   }
 
-  const float agent_x = FLAMEGPU->getVariable<float>("x");
-  const float agent_y = FLAMEGPU->getVariable<float>("y");
-  const float agent_z = FLAMEGPU->getVariable<float>("z");
-  const float ECM_BOUNDARY_INTERACTION_RADIUS = FLAMEGPU->environment.getProperty<float>("ECM_BOUNDARY_INTERACTION_RADIUS");
-  auto BOUNDARY_CONC_INIT_MULTI = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, 6>("BOUNDARY_CONC_INIT_MULTI");
-  auto BOUNDARY_CONC_FIXED_MULTI = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, 6>("BOUNDARY_CONC_FIXED_MULTI");
-
-  // Face order is +X, -X, +Y, -Y, +Z, -Z, as in the existing boundary function.
-  const float positions[6] = {agent_x, agent_x, agent_y, agent_y, agent_z, agent_z};
-  float separations[6] = {};
-  for (int j = 0; j < 6; j++) {
-    separations[j] = positions[j] - FLAMEGPU->environment.getProperty<float>("COORDS_BOUNDARIES", j);
-  }
-
+  // This kernel runs on the parent clock. Initial values expire after one interval.
+  const bool initial = FLAMEGPU->getStepCounter() == 0;
   for (int i = 0; i < N_SPECIES; i++) {
-    float max_conc = -1.0f; // -1 means no prescribed concentration for this species.
-    for (int j = 0; j < 6; j++) {
-      if (fabsf(separations[j]) < ECM_BOUNDARY_INTERACTION_RADIUS) {
-        max_conc = fmaxf(max_conc, (float)BOUNDARY_CONC_INIT_MULTI[i][j]);
-        max_conc = fmaxf(max_conc, (float)BOUNDARY_CONC_FIXED_MULTI[i][j]);
+    float prescribed = -1.0f;
+    for (int face = 0; face < 6; face++) {
+      if (!on_face[face]) continue;
+      const int index = 6 * i + face;
+      if (initial) {
+        prescribed = fmaxf(prescribed, FLAMEGPU->environment.getProperty<float>("BOUNDARY_CONC_INIT_MULTI", index));
       }
+      prescribed = fmaxf(prescribed, FLAMEGPU->environment.getProperty<float>("BOUNDARY_CONC_FIXED_MULTI", index));
     }
-    FLAMEGPU->setVariable<float, N_SPECIES>("diffusion_boundary", i, max_conc);
+    FLAMEGPU->setVariable<float, N_SPECIES>("diffusion_boundary", i, prescribed);
+    const float floor = FLAMEGPU->getVariable<float, N_SPECIES>("diffusion_vascular_floor", i);
+    const float concentration = FLAMEGPU->getVariable<float, N_SPECIES>("C_sp", i);
+    // A prescribed face takes precedence over a vessel at the same node.
+    const float value = prescribed >= 0.0f ? prescribed : fmaxf(concentration, floor);
+    FLAMEGPU->setVariable<float, N_SPECIES>("C_sp", i, value);
+  }
 
-    const float vascular_floor = FLAMEGPU->getVariable<float, N_SPECIES>("diffusion_vascular_floor", i);
-    if (vascular_floor >= 0.0f) {
-      C_sp[i] = fmaxf(C_sp[i], vascular_floor);
-    }
-    // A prescribed boundary concentration takes precedence over a vessel floor.
-    if (max_conc >= 0.0f) {
-      C_sp[i] = max_conc;
-    }
-    FLAMEGPU->setVariable<float, N_SPECIES>("C_sp", i, C_sp[i]);
-    if (aggregate) {
-      // One owner per voxel. Reset before, never during, the CELL scatter.
-      const int voxel = FLAMEGPU->getVariable<int>("grid_lin_id");
-      auto source = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("C_SP_MACRO");
-      auto loss = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("EXCHANGE_LOSS");
-      auto offset = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("EXCHANGE_OFFSET");
+  if (FLAMEGPU->environment.getProperty<unsigned int>("INCLUDE_CELLS")) {
+    // One owner per voxel. Reset before, never during, the CELL scatter.
+    const int voxel = FLAMEGPU->getVariable<int>("grid_lin_id");
+    auto source = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("C_SP_MACRO");
+    auto loss = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("EXCHANGE_LOSS");
+    auto offset = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("EXCHANGE_OFFSET");
+    for (int i = 0; i < N_SPECIES; i++) {
       source[i][voxel].exchange(0.0f);
       loss[i][voxel].exchange(0.0f);
       offset[i][voxel].exchange(0.0f);

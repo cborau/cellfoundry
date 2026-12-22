@@ -14,6 +14,7 @@ _ORIGINAL_ARGV = list(_sys.argv)          # snapshot BEFORE pyflamegpu touches s
 from helper_module import parse_model_args
 _CLI_ARGS = parse_model_args(_ORIGINAL_ARGV[1:])  # --help exits before simulation imports/setup
 from pyflamegpu import *
+from multiscale_diffusion import DiffusionEngine
 import subprocess
 import time, math
 from dataclasses import make_dataclass
@@ -208,13 +209,12 @@ N_SPECIES = 3
 # Use check_hard_coded_values.py to automatically update all c++ files using N_SPECIES
 # Use tools/resize_array_variables.py to automatically resize all per-species arrays.
 DIFFUSION_COEFF_MULTI = [5.0, 5.0, 5.0]  # diffusion coefficient in [um^2/s] per specie
-TIME_STEP_DIFFUSION = None  # [s] per-species maximum dt, e.g. [0.01, 0.1, 1.0]. None retains the legacy solver.
+TIME_STEP_DIFFUSION = None  # optional per-species upper limits [s]. None uses the CFL bound alone.
 DIFFUSION_MIN_SPACING = None  # [um] optional minimum neighbor distances for the run; None estimates them from boundary speeds and duration.
 DIFFUSION_CFL_SAFETY = 0.9  # explicit diffusion uses at most this fraction of its positivity limit
 DIFFUSION_MAX_SUBSTEPS = 1000000  # fail clearly if an explicit species becomes impractically expensive
-DIFFUSION_AGGREGATE_EXCHANGE = False  # scatter CELL rates once, apply them at every diffusion substep
-DIFFUSION_EARLY_EXIT = None  # optional booleans per species, e.g. [True, False, False]
-DIFFUSION_CHECK_INTERVAL = 100  # substeps between residual checks for opted-in species
+DIFFUSION_EARLY_EXIT = None  # automatic for all species. Set False per species to require the full transient.
+DIFFUSION_CHECK_INTERVAL = 100  # no convergence checks for clocks this short or shorter
 DIFFUSION_REL_TOL = 1e-5  # relative tolerance on estimated remaining field drift
 DIFFUSION_ABS_TOL = 1e-8  # absolute tolerance in concentration units
 ECM_DEGRADATION_RATE_MULTI = [0.0, 0.0, 0.0]  # first-order ECM degradation (or decay) [1/s] per species (0 = no degradation)
@@ -668,12 +668,8 @@ else:
     VASC_NODES = None
     N_VASC_NODES = 0
 
-UNSTABLE_DIFFUSION = False
-MULTISCALE_DIFFUSION = INCLUDE_DIFFUSION and TIME_STEP_DIFFUSION is not None
 DIFFUSION_GROUPS = ()
-if not MULTISCALE_DIFFUSION and (DIFFUSION_AGGREGATE_EXCHANGE or DIFFUSION_EARLY_EXIT is not None):
-    raise ValueError("Aggregated exchange and early exit require INCLUDE_DIFFUSION and TIME_STEP_DIFFUSION")
-if MULTISCALE_DIFFUSION:
+if INCLUDE_DIFFUSION:
     DIFFUSION_GROUPS = validate_diffusion_parameters(globals())
     DIFFUSION_MIN_SPACING_EFFECTIVE = (list(DIFFUSION_MIN_SPACING) if DIFFUSION_MIN_SPACING is not None
                                        else expected_min_diffusion_spacing(globals()))
@@ -681,41 +677,6 @@ if MULTISCALE_DIFFUSION:
     for group in DIFFUSION_GROUPS:
         print(f"Diffusion species {group.species}: {group.substeps} substeps x {group.dt:g} s per {TIME_STEP:g} s main step"
               + (" (early exit enabled)" if group.early_exit else ""))
-# Check diffusion parameters
-if INCLUDE_DIFFUSION and not MULTISCALE_DIFFUSION:
-    if (len(DIFFUSION_COEFF_MULTI) != N_SPECIES) or (len(BOUNDARY_CONC_INIT_MULTI) != N_SPECIES) or (
-            len(BOUNDARY_CONC_FIXED_MULTI) != N_SPECIES):
-        print('ERROR: you must define a diffusion coefficient and the boundary conditions for each species simulated')
-        critical_error = True
-    # Check diffusion values for numerical stability
-    dx = L0_x / (ECM_AGENTS_PER_DIR[0] - 1)
-    for i in range(N_SPECIES):
-        Fi_x = 3 * (DIFFUSION_COEFF_MULTI[i] * TIME_STEP / (dx * dx))  # this value should be < 0.5
-        # print('Fi_x value: {0} for species {1}'.format(Fi_x, i + 1))
-        if Fi_x > 0.5:
-            print(
-                f'WARNING: diffusion problem is ill conditioned (Fi_x {Fi_x} should be < 0.5), check parameters and consider decreasing time step\nSemi-implicit diffusion will be used instead')
-            UNSTABLE_DIFFUSION = True
-    dy = L0_y / (ECM_AGENTS_PER_DIR[1] - 1)
-    for i in range(N_SPECIES):
-        Fi_y = 3 * (DIFFUSION_COEFF_MULTI[i] * TIME_STEP / (dy * dy))  # this value should be < 0.5
-        # print('Fi_y value: {0} for species {1}'.format(Fi_y, i + 1))
-        if Fi_y > 0.5:
-            print(
-                f'WARNING: diffusion problem is ill conditioned (Fi_y {Fi_y} should be < 0.5), check parameters and consider decreasing time step\nSemi-implicit diffusion will be used instead')
-            UNSTABLE_DIFFUSION = True
-    dz = L0_z / (ECM_AGENTS_PER_DIR[2] - 1)
-    for i in range(N_SPECIES):
-        Fi_z = 3 * (DIFFUSION_COEFF_MULTI[i] * TIME_STEP / (dz * dz))  # this value should be < 0.5
-        # print('Fi_z value: {0} for species {1}'.format(Fi_z, i + 1))
-        if Fi_z > 0.5:
-            print(
-                f'WARNING: diffusion problem is ill conditioned (Fi_z {Fi_z} should be < 0.5), check parameters and consider decreasing time step\nSemi-implicit diffusion will be used instead')
-            UNSTABLE_DIFFUSION = True
-    if not INCLUDE_FIBRE_NETWORK and HETEROGENEOUS_DIFFUSION:
-        print(f'WARNING: HETEROGENEOUS_DIFFUSION is set to True but no fibre network is included, default D values ({DIFFUSION_COEFF_MULTI}) will be used instead')
-        HETEROGENEOUS_DIFFUSION = False
-
 if INCLUDE_CELLS:
     _max_cell_radius = max(CELL_RADIUS) if isinstance(CELL_RADIUS, list) else CELL_RADIUS
     if INCLUDE_LUMEN and not ORGANOID_ASSAY and not MONOLAYER_ASSAY:
@@ -796,265 +757,6 @@ if not _OPTUNA_QUIET:
 # +====================================================================+
 
 
-# Multiscale diffusion host functions and submodel construction
-
-class CheckDiffusionStability(pyflamegpu.HostFunction):
-    """Reject invalid geometry/data or an unsafe fixed diffusion timestep.
-
-    The agent function sets a named error code. Checking before the next
-    substep (or the final macro commit) prevents a failed update from being
-    accepted or exported. This check never changes the planned timestep.
-    """
-
-    def run(self, api):
-        error = api.agent("ECM").maxUInt("diffusion_error")
-        if error == 1:
-            reject_trial("Multiscale diffusion encountered a non-finite concentration, negative "
-                         "aggregated exchange result, invalid diffusion coefficient, or invalid neighbor distance")
-        if error == 2:
-            reject_trial("Multiscale diffusion exceeded the fixed CFL bound. "
-                             "Choose a smaller DIFFUSION_MIN_SPACING or TIME_STEP_DIFFUSION "
-                             "and restart; no timestep adaptation is performed.")
-
-
-class DiffusionSubmodelDebug(pyflamegpu.HostFunction):
-    """Report submodel calls and two ECM probes without logging every substep."""
-
-    def __init__(self, group_index, group, phase, dimensions, interval, time_step, log_cell=False, condition=None):
-        super().__init__()
-        self.group_index = group_index
-        self.group = group
-        self.phase = phase
-        self.interval = interval
-        self.time_step = time_step
-        self.log_cell = log_cell
-        self.condition = condition
-        center = tuple(n // 2 for n in dimensions)
-        neighbor = (min(center[0] + 1, dimensions[0] - 1), center[1], center[2])
-        self.probes = {center: "center", neighbor: "+x neighbor"}
-
-    def run(self, api):
-        step = api.getStepCounter() + 1
-        if step != 1 and step % self.interval != 0:
-            return
-        count = str(self.group.substeps)
-        if self.group.early_exit and self.condition is not None:
-            count = f"{self.condition.last_count}/{self.group.substeps}"
-        print(f"[DIFFUSION] main step {step} | t={(step - 1) * self.time_step:g}.."
-              f"{step * self.time_step:g} s | submodel {self.group_index} {self.phase} | "
-              f"species={list(self.group.species)} | {count} x {self.group.dt:g} s")
-        for item in api.agent("ECM").getPopulationData():
-            grid = tuple(item.getVariableUInt8(f"grid_{axis}") for axis in "ijk")
-            if grid in self.probes:
-                xyz = tuple(item.getVariableFloat(axis) for axis in "xyz")
-                concentrations = ", ".join(f"{value:.6g}" for value in item.getVariableArrayFloat("C_sp"))
-                print(f"  ECM {self.probes[grid]} grid={grid} xyz={xyz} C_sp=[{concentrations}]")
-        if self.log_cell:
-            for item in api.agent("CELL").getPopulationData():
-                xyz = tuple(item.getVariableFloat(axis) for axis in "xyz")
-                concentrations = ", ".join(f"{value:.6g}" for value in item.getVariableArrayFloat("C_sp"))
-                print(f"  CELL id={item.getVariableInt('id')} xyz={xyz} C_sp=[{concentrations}]")
-                break  # One representative cell is enough for a debug sample.
-
-
-class CheckCellExchange(pyflamegpu.HostFunction):
-    """Reject invalid inputs before transport and failed accounting before division."""
-
-    def run(self, api):
-        error = api.agent("CELL").maxUInt8("exchange_error")
-        if error:
-            reasons = {1: "check radius, position and voxel geometry",
-                       2: "check rates, saturation and intracellular amounts",
-                       3: "non-finite transfer or overdrawn intracellular pool",
-                       4: "invalid intracellular reaction result, check TIME_STEP * k_reaction"}
-            reject_trial(f"Invalid aggregated CELL exchange: {reasons[error]}")
-
-
-class ExitAfterDiffusionSubsteps(pyflamegpu.HostCondition):
-    """Always enforce CFL. Only explicitly opted-in groups can finish early."""
-
-    def __init__(self, substeps, check_interval=0):
-        super().__init__()
-        self.substeps = substeps
-        self.check_interval = check_interval
-        self.calls = self.executed = self.early_exits = self.last_count = 0
-        self.roundoff_stops = 0
-        self.stability_check = CheckDiffusionStability()
-
-    def run(self, api):
-        self.stability_check.run(api)
-        # FLAMEGPU evaluates this before incrementing the local step counter.
-        # The counter resets each time the parent invokes this submodel.
-        completed_substeps = api.getStepCounter() + 1
-        if completed_substeps < self.substeps:
-            if not self.check_interval or completed_substeps % self.check_interval:
-                return pyflamegpu.CONTINUE
-            if api.agent("ECM").maxUInt8("diffusion_pending"):
-                if api.agent("ECM").maxUInt8("diffusion_changed"):
-                    return pyflamegpu.CONTINUE
-                # All inputs except C are frozen. An identical float32 field
-                # will repeat exactly, even if the analytic residual persists.
-                self.roundoff_stops += 1
-            self.early_exits += 1
-        self.calls += 1
-        self.last_count = completed_substeps
-        self.executed += completed_substeps
-        return pyflamegpu.EXIT
-
-
-def _new_diffusion_message(model, size, dimensions):
-    """Declare the position/concentration message used within a diffusion model."""
-    message = model.newMessageArray3D("multiscale_ecm_diffusion_message")
-    message.setDimensions(*dimensions)
-    for name in ("x", "y", "z"):
-        message.newVariableFloat(name)
-    for name in ("C_sp", "D_sp"):
-        message.newVariableArrayFloat(name, size)
-    return message
-
-
-def _register_multiscale_diffusion(model, ns):
-    """Register ordinary C++ functions and the fixed diffusion submodels.
-
-    ECM agent variables are declared with the main ECM schema below. Each
-    submodel maps the variables it uses. Its own DIFFUSION_ACTIVE_SPECIES
-    environment array selects its group; C++ source files are never rewritten.
-    """
-    size = ns["N_SPECIES"]
-    dimensions = ns["ECM_AGENTS_PER_DIR"]
-    groups = ns["DIFFUSION_GROUPS"]
-    env = model.Environment()
-    agent = model.Agent("ECM")
-    _new_diffusion_message(model, size, dimensions)
-    aggregate = ns.get("DIFFUSION_AGGREGATE_EXCHANGE", False)
-    check_interval = ns.get("DIFFUSION_CHECK_INTERVAL", 100)
-    # C_SP_MACRO temporarily holds the source. Commit restores the final
-    # concentration before cells read their time-averaged exposure.
-    exchange_buffers = ("EXCHANGE_LOSS", "EXCHANGE_OFFSET")
-    exchange_check = None
-    if aggregate:
-        for name in exchange_buffers:
-            env.newMacroPropertyFloat(name, size, ns["ECM_POPULATION_SIZE"])
-        cell = model.Agent("CELL")
-        cell.newVariableUInt8("exchange_error", 0)
-        cell.newVariableInt("exchange_voxel", -1)
-        cell.newVariableArrayFloat("exchange_source", size)
-        cell.newVariableArrayFloat("exchange_loss", size)
-        cell.newRTCFunctionFile("multiscale_cell_exchange", "multiscale_cell_exchange.cpp").setMessageInput("ecm_grid_location_message")
-        cell.newRTCFunctionFile("multiscale_cell_account", "multiscale_cell_account.cpp")
-        exchange_check = CheckCellExchange()
-
-    def solver_options(environment, count, early):
-        environment.newPropertyUInt("DIFFUSION_AGGREGATE_EXCHANGE", int(aggregate))
-        environment.newPropertyUInt("DIFFUSION_SUBSTEPS", count)
-        environment.newPropertyUInt("DIFFUSION_CHECK_INTERVAL", check_interval if early else 0)
-        environment.newPropertyFloat("DIFFUSION_REL_TOL", ns.get("DIFFUSION_REL_TOL", 1e-5))
-        environment.newPropertyFloat("DIFFUSION_ABS_TOL", ns.get("DIFFUSION_ABS_TOL", 1e-8))
-
-    solver_options(env, 1, False)
-
-    # Requested timesteps remain in the Python configuration. The environment
-    # contains the effective dt = TIME_STEP / substeps used for each species.
-    effective_timesteps = [0.0] * size
-    parent_active_species = [0] * size
-    for group in groups:
-        for species in group.species:
-            effective_timesteps[species] = group.dt
-            if group.substeps == 1:
-                parent_active_species[species] = 1
-    env.newPropertyArrayFloat("TIME_STEP_DIFFUSION", effective_timesteps)
-    env.newPropertyArrayUInt("DIFFUSION_ACTIVE_SPECIES", parent_active_species)
-    env.newPropertyFloat("DIFFUSION_CFL_SAFETY", ns["DIFFUSION_CFL_SAFETY"])
-
-    agent.newRTCFunctionFile("multiscale_ecm_diffusion_output", "multiscale_ecm_diffusion_output.cpp").setMessageOutput("multiscale_ecm_diffusion_message")
-    agent.newRTCFunctionFile("multiscale_ecm_diffusion_prepare", "multiscale_ecm_diffusion_prepare.cpp")
-    agent.newRTCFunctionFile("multiscale_ecm_diffusion_commit", "multiscale_ecm_diffusion_commit.cpp")
-    if any(parent_active_species):
-        agent.newRTCFunctionFile("multiscale_ecm_diffusion_step", "multiscale_ecm_diffusion_step.cpp").setMessageInput("multiscale_ecm_diffusion_message")
-
-    if ns.get("MOVING_BOUNDARIES") and ns.get("INCLUDE_VASCULARIZATION"):
-        velocity = model.newMessageArray3D("multiscale_ecm_velocity_message")
-        velocity.setDimensions(*dimensions)
-        for name in ("vx", "vy", "vz"):
-            velocity.newVariableFloat(name)
-        agent.newRTCFunctionFile("multiscale_ecm_velocity_output", "multiscale_ecm_velocity_output.cpp").setMessageOutput("multiscale_ecm_velocity_message")
-
-    nested = [group.substeps > 1 for group in groups]
-    submodels = []
-    conditions = {}
-    keep_alive = []
-    debug_loggers = {}
-    debug_interval = int(ns.get("DEBUG_PRINT_INTERVAL", 0))
-    for group_index, group in enumerate(groups):
-        if group.substeps == 1:
-            submodels.append(None)
-            continue
-
-        sub = pyflamegpu.ModelDescription(f"multiscale_diffusion_group_{group_index}")
-        sub_env = sub.Environment()
-        solver_options(sub_env, group.substeps, group.early_exit)
-        active_species = [int(species in group.species) for species in range(size)]
-        # This selector belongs only to this submodel and is NOT mapped to the
-        # parent's selector (which enables only the species needing one step).
-        sub_env.newPropertyArrayUInt("DIFFUSION_ACTIVE_SPECIES", active_species)
-        sub_env.newPropertyArrayFloat("TIME_STEP_DIFFUSION", effective_timesteps)
-        sub_env.newPropertyArrayUInt("ECM_AGENTS_PER_DIR", dimensions)
-        sub_env.newPropertyArrayFloat("ECM_DEGRADATION_RATE_MULTI", ns["ECM_DEGRADATION_RATE_MULTI"])
-        sub_env.newPropertyUInt("HETEROGENEOUS_DIFFUSION", ns["HETEROGENEOUS_DIFFUSION"])
-        sub_env.newPropertyArrayFloat("DIFFUSION_COEFF_MULTI", ns["DIFFUSION_COEFF_MULTI"])
-        sub_env.newPropertyFloat("DIFFUSION_CFL_SAFETY", ns["DIFFUSION_CFL_SAFETY"])
-
-        sub_agent = sub.newAgent("ECM")
-        if aggregate:
-            sub_agent.newVariableInt("grid_lin_id")
-            for name in (*exchange_buffers, "C_SP_MACRO"):
-                sub_env.newMacroPropertyFloat(name, size, ns["ECM_POPULATION_SIZE"])
-        if group.early_exit:
-            sub_agent.newVariableUInt8("diffusion_pending", 0)
-            sub_agent.newVariableUInt8("diffusion_changed", 0)
-        for name in ("x", "y", "z"):
-            sub_agent.newVariableFloat(name)
-        for name in ("grid_i", "grid_j", "grid_k"):
-            sub_agent.newVariableUInt8(name)
-        for name in ("C_sp", "D_sp"):
-            sub_agent.newVariableArrayFloat(name, size)
-        for name in ("diffusion_boundary", "diffusion_vascular_floor"):
-            sub_agent.newVariableArrayFloat(name, size, [-1.0] * size)
-        sub_agent.newVariableUInt("diffusion_error", 0)
-        _new_diffusion_message(sub, size, dimensions)
-        sub_agent.newRTCFunctionFile("multiscale_ecm_diffusion_output", "multiscale_ecm_diffusion_output.cpp").setMessageOutput("multiscale_ecm_diffusion_message")
-        sub_agent.newRTCFunctionFile("multiscale_ecm_diffusion_step", "multiscale_ecm_diffusion_step.cpp").setMessageInput("multiscale_ecm_diffusion_message")
-        sub.newLayer("Publish_Concentrations").addAgentFunction("ECM", "multiscale_ecm_diffusion_output")
-        sub.newLayer("Diffusion_Step").addAgentFunction("ECM", "multiscale_ecm_diffusion_step")
-        condition = ExitAfterDiffusionSubsteps(group.substeps, check_interval if group.early_exit else 0)
-        conditions[group_index] = condition
-        sub.addExitCondition(condition)
-        binding = model.newSubModel(f"multiscale_diffusion_group_{group_index}", sub)
-        binding.bindAgent("ECM", "ECM", True, True)
-        if aggregate:
-            for name in (*exchange_buffers, "C_SP_MACRO"):
-                binding.SubEnvironment().mapMacroProperty(name, name)
-        for prop in ("TIME_STEP_DIFFUSION", "ECM_AGENTS_PER_DIR", "ECM_DEGRADATION_RATE_MULTI",
-                     "HETEROGENEOUS_DIFFUSION", "DIFFUSION_COEFF_MULTI", "DIFFUSION_CFL_SAFETY"):
-            binding.SubEnvironment().mapProperty(prop, prop)
-        submodels.append(binding)
-        keep_alive.extend((sub, condition, binding))
-        if ns.get("DEBUG_PRINTING", False) and debug_interval > 0:
-            log_cell = ns.get("INCLUDE_CELLS", False) and not debug_loggers
-            before = DiffusionSubmodelDebug(group_index, group, "START", dimensions,
-                                           debug_interval, ns["TIME_STEP"], log_cell=log_cell)
-            after = DiffusionSubmodelDebug(group_index, group, "END", dimensions,
-                                          debug_interval, ns["TIME_STEP"], condition=condition)
-            debug_loggers[group_index] = (before, after)
-            keep_alive.extend((before, after))
-
-    stability_check = CheckDiffusionStability()
-    keep_alive.append(stability_check)
-    return dict(groups=groups, nested=nested, submodels=submodels, conditions=conditions,
-                exchange_check=exchange_check,
-                stability_check=stability_check, keep_alive=keep_alive, debug_loggers=debug_loggers)
-
-
 # ++==================================================================++
 # ++ Files                                                             |
 # ++==================================================================++
@@ -1069,9 +771,7 @@ AGENT Files
 """
 ecm_grid_location_data_file = "ecm_grid_location_data.cpp"
 ecm_ecm_interaction_file = "ecm_ecm_interaction.cpp"
-ecm_boundary_concentration_conditions_file = "ecm_boundary_concentration_conditions.cpp"
 ecm_move_file = "ecm_move.cpp"
-ecm_Csp_update_file = "ecm_Csp_update.cpp"
 ecm_Dsp_update_file = "ecm_Dsp_update.cpp"
 ecm_Dsp_lumen_update_file = "ecm_Dsp_lumen_update.cpp"
 
@@ -1079,7 +779,6 @@ ecm_Dsp_lumen_update_file = "ecm_Dsp_lumen_update.cpp"
   CELL
 """
 cell_spatial_location_data_file = "cell_spatial_location_data.cpp"
-cell_ecm_interaction_metabolism_file = "cell_ecm_interaction_metabolism.cpp"
 cell_move_file = "cell_move.cpp"
 cell_cell_interaction_file = "cell_cell_interaction.cpp"
 cell_fnode_repulsion_file = "cell_fnode_repulsion.cpp"
@@ -1175,8 +874,6 @@ env.newPropertyArrayUInt("ECM_AGENTS_PER_DIR", ECM_AGENTS_PER_DIR)
 # Diffusion coefficient
 env.newPropertyUInt("INCLUDE_DIFFUSION", INCLUDE_DIFFUSION)
 env.newPropertyUInt("HETEROGENEOUS_DIFFUSION", HETEROGENEOUS_DIFFUSION)
-env.newPropertyUInt("UNSTABLE_DIFFUSION", UNSTABLE_DIFFUSION)
-env.newPropertyUInt("MULTISCALE_DIFFUSION", MULTISCALE_DIFFUSION)
 if INCLUDE_FIBRE_NETWORK:
     env.newPropertyUInt("AVG_NETWORK_VOXEL_DENSITY", AVG_NETWORK_VOXEL_DENSITY)
 env.newPropertyArrayFloat("DIFFUSION_COEFF_MULTI", DIFFUSION_COEFF_MULTI)
@@ -1212,10 +909,6 @@ env.newPropertyFloat("FIBRE_NODE_BOUNDARY_EQUILIBRIUM_DISTANCE", FIBRE_NODE_BOUN
 env.newPropertyFloat("FIBRE_SEGMENT_EQUILIBRIUM_DISTANCE",FIBRE_SEGMENT_EQUILIBRIUM_DISTANCE)
 # Model macro/globals
 env.newMacroPropertyFloat("C_SP_MACRO", N_SPECIES, ECM_POPULATION_SIZE)
-env.newMacroPropertyFloat("BOUNDARY_CONC_INIT_MULTI", N_SPECIES,
-                          6)  # a 2D matrix with the 6 boundary conditions (columns) for each species (rows)
-env.newMacroPropertyFloat("BOUNDARY_CONC_FIXED_MULTI", N_SPECIES,
-                          6)  # a 2D matrix with the 6 boundary conditions (columns) for each species (rows)
 env.newMacroPropertyInt("MACRO_MAX_GLOBAL_CELL_ID", 1)  # shared current max CELL id across all proliferating cells
 env.newMacroPropertyInt("MACRO_MAX_GLOBAL_FNODE_ID", 1)  # shared current max FNODE id across all remodeling cells
 if INCLUDE_CELLS and (ORGANOID_ASSAY or MONOLAYER_ASSAY) and INCLUDE_LUMEN:
@@ -1398,7 +1091,6 @@ env.newPropertyFloat("MAX_STRAIN_K_FACTOR", MAX_STRAIN_K_FACTOR)
 # Other globals
 env.newPropertyFloat("PI", 3.1415)
 env.newPropertyUInt("DEBUG_PRINTING", DEBUG_PRINTING)
-env.newPropertyUInt("DEBUG_DIFFUSION", False)
 env.newPropertyFloat("EPSILON", EPSILON)
 env.newPropertyUInt("MOVING_BOUNDARIES", MOVING_BOUNDARIES)
 env.newPropertyUInt("ABORT_ON_UNSTABLE_FNODE_MOVE", ABORT_ON_UNSTABLE_FNODE_MOVE)
@@ -1516,7 +1208,6 @@ if INCLUDE_CELLS and (ORGANOID_ASSAY or MONOLAYER_ASSAY) and INCLUDE_LUMEN:
 
 ECM_grid_location_message = model.newMessageArray3D("ecm_grid_location_message")
 ECM_grid_location_message.setDimensions(ECM_AGENTS_PER_DIR[0], ECM_AGENTS_PER_DIR[1], ECM_AGENTS_PER_DIR[2])
-ECM_grid_location_message.newVariableInt("id")
 ECM_grid_location_message.newVariableFloat("x")
 ECM_grid_location_message.newVariableFloat("y")
 ECM_grid_location_message.newVariableFloat("z")
@@ -1524,23 +1215,17 @@ ECM_grid_location_message.newVariableInt("grid_lin_id")
 ECM_grid_location_message.newVariableUInt8("grid_i")
 ECM_grid_location_message.newVariableUInt8("grid_j")
 ECM_grid_location_message.newVariableUInt8("grid_k")
-ECM_grid_location_message.newVariableArrayFloat("D_sp", N_SPECIES)  # diffusion coefficient of each species at the agent location (used for heterogeneous diffusion)
-ECM_grid_location_message.newVariableArrayFloat("C_sp", N_SPECIES)  
 ECM_grid_location_message.newVariableArrayFloat("C_sp_sat", N_SPECIES) 
 ECM_grid_location_message.newVariableFloat("k_elast")
-ECM_grid_location_message.newVariableFloat("d_dumping")
 ECM_grid_location_message.newVariableFloat("vx")
 ECM_grid_location_message.newVariableFloat("vy")
 ECM_grid_location_message.newVariableFloat("vz")
-ECM_grid_location_message.newVariableFloat("fx")
-ECM_grid_location_message.newVariableFloat("fy")
-ECM_grid_location_message.newVariableFloat("fz")
-ECM_grid_location_message.newVariableUInt8("clamped_bx_pos")
-ECM_grid_location_message.newVariableUInt8("clamped_bx_neg")
-ECM_grid_location_message.newVariableUInt8("clamped_by_pos")
-ECM_grid_location_message.newVariableUInt8("clamped_by_neg")
-ECM_grid_location_message.newVariableUInt8("clamped_bz_pos")
-ECM_grid_location_message.newVariableUInt8("clamped_bz_neg")
+
+if MOVING_BOUNDARIES and INCLUDE_VASCULARIZATION:
+    ECM_velocity_message = model.newMessageArray3D("multiscale_ecm_velocity_message")
+    ECM_velocity_message.setDimensions(*ECM_AGENTS_PER_DIR)
+    for axis in ("vx", "vy", "vz"):
+        ECM_velocity_message.newVariableFloat(axis)
 
 if INCLUDE_CELLS:
     # If message type is MessageSpatial3D, variables x, y, z are included internally.
@@ -1790,10 +1475,6 @@ ECM_agent.newVariableUInt8("grid_k", 0)
 ECM_agent.newVariableArrayFloat("D_sp", N_SPECIES) # diffusion coefficient of each species at the agent location (used for heterogeneous diffusion)
 ECM_agent.newVariableArrayFloat("C_sp", N_SPECIES) # species concentrations at this ECM node
 ECM_agent.newVariableArrayFloat("C_sp_sat", N_SPECIES) # saturation concentrations for each species
-if MULTISCALE_DIFFUSION:
-    ECM_agent.newVariableArrayFloat("diffusion_boundary", N_SPECIES, [-1.0] * N_SPECIES) # cached prescribed boundary concentration; -1 = none
-    ECM_agent.newVariableArrayFloat("diffusion_vascular_floor", N_SPECIES, [-1.0] * N_SPECIES) # cached vascular minimum concentration; -1 = none
-    ECM_agent.newVariableUInt("diffusion_error", 0) # 0 = valid, 1 = invalid data, 2 = unsafe fixed diffusion timestep
 ECM_agent.newVariableFloat("k_elast") # ECM spring stiffness [nN/um] (used only for smooth grid adapation if boundaries move)
 ECM_agent.newVariableFloat("d_dumping") # ECM damping coefficient [nN*s/um] (used only for smooth grid adapation if boundaries move)
 ECM_agent.newVariableFloat("vx") # ECM grid-point velocity [um/s] (used only for smooth grid adapation if boundaries move)
@@ -1809,9 +1490,11 @@ ECM_agent.newVariableUInt8("clamped_by_neg")
 ECM_agent.newVariableUInt8("clamped_bz_pos")
 ECM_agent.newVariableUInt8("clamped_bz_neg")
 ECM_agent.newRTCFunctionFile("ecm_grid_location_data", ecm_grid_location_data_file).setMessageOutput("ecm_grid_location_message")
-ECM_agent.newRTCFunctionFile("ecm_ecm_interaction", ecm_ecm_interaction_file).setMessageInput("ecm_grid_location_message")
-ECM_agent.newRTCFunctionFile("ecm_boundary_concentration_conditions", ecm_boundary_concentration_conditions_file)
-ECM_agent.newRTCFunctionFile("ecm_Csp_update", ecm_Csp_update_file)
+if MOVING_BOUNDARIES:
+    ECM_agent.newRTCFunctionFile("ecm_ecm_interaction", ecm_ecm_interaction_file).setMessageInput("ecm_grid_location_message")
+    if INCLUDE_VASCULARIZATION:
+        ECM_agent.newRTCFunctionFile("multiscale_ecm_velocity_output", "multiscale_ecm_velocity_output.cpp").setMessageOutput(
+            "multiscale_ecm_velocity_message")
 if HETEROGENEOUS_DIFFUSION and INCLUDE_FIBRE_NETWORK:
     ECM_agent.newRTCFunctionFile("ecm_Dsp_update", ecm_Dsp_update_file).setMessageInput("fnode_spatial_location_message")
 if INCLUDE_CELLS and (ORGANOID_ASSAY or MONOLAYER_ASSAY) and INCLUDE_LUMEN and HETEROGENEOUS_DIFFUSION:
@@ -1911,8 +1594,6 @@ if INCLUDE_CELLS:
         cfr = CELL_agent.newRTCFunctionFile("cell_fnode_remodel", cell_fnode_remodel_file)
         cfr.setMessageInput("fnode_spatial_location_message")
         cfr.setAgentOutput(FNODE_agent)
-    if not DIFFUSION_AGGREGATE_EXCHANGE:
-        CELL_agent.newRTCFunctionFile("cell_ecm_interaction_metabolism", cell_ecm_interaction_metabolism_file).setMessageInput("ecm_grid_location_message")
     register_cell_rtc(CELL_agent, "cell_move", cell_move_file, INCLUDE_FOCAL_ADHESIONS)
     if (ORGANOID_ASSAY or MONOLAYER_ASSAY) and INCLUDE_LUMEN:
         CELL_agent.newRTCFunctionFile("cell_lumen_interaction", cell_lumen_interaction_file).setMessageInput("lumen_spatial_location_message")
@@ -1966,9 +1647,8 @@ if INCLUDE_CELLS:
         ccf.setAgentOutput(CELL_agent)
         ccf.setAllowAgentDeath(True)
 
-# Exchange extends the CELL schema. Moving VASC agents below also need the
-# multiscale velocity message at the time their movement function is bound.
-_DIFFUSION_ENGINE = _register_multiscale_diffusion(model, globals()) if MULTISCALE_DIFFUSION else None
+# Register transport after the ECM and CELL schemas are defined.
+_DIFFUSION_ENGINE = DiffusionEngine(model, _EFFECTIVE_CONFIG) if INCLUDE_DIFFUSION else None
 
 """
   FOCAD agent
@@ -2090,7 +1770,7 @@ if INCLUDE_VASCULARIZATION:
     VASC_agent.newRTCFunctionFile("vasc_spatial_location_data", vasc_spatial_location_data_file).setMessageOutput("vasc_spatial_location_message")
     if MOVING_BOUNDARIES:
         VASC_agent.newRTCFunctionFile("vasc_move", vasc_move_file).setMessageInput(
-            "multiscale_ecm_velocity_message" if MULTISCALE_DIFFUSION else "ecm_grid_location_message")
+            "multiscale_ecm_velocity_message")
     if INCLUDE_CELLS and INCLUDE_VASCULAR_CELL_RECRUITMENT:
         vasc_ecm_cell_spawn_fn = VASC_agent.newRTCFunctionFile("vasc_ecm_cell_spawn", vasc_ecm_cell_spawn_file)
         vasc_ecm_cell_spawn_fn.setAgentOutput(CELL_agent)
@@ -2570,10 +2250,6 @@ class initAgentPopulations(pyflamegpu.HostFunction):
                     instance.setVariableArrayFloat("D_sp", DIFFUSION_COEFF_MULTI)
                     instance.setVariableArrayFloat("C_sp", INIT_ECM_CONCENTRATION_VALS)
                     instance.setVariableArrayFloat("C_sp_sat", INIT_ECM_SAT_CONCENTRATION_VALS)
-                    if MULTISCALE_DIFFUSION:
-                        instance.setVariableArrayFloat("diffusion_boundary", [-1.0] * N_SPECIES)
-                        instance.setVariableArrayFloat("diffusion_vascular_floor", [-1.0] * N_SPECIES)
-                        instance.setVariableUInt("diffusion_error", 0)
                     instance.setVariableUInt8("clamped_bx_pos", 0)
                     instance.setVariableUInt8("clamped_bx_neg", 0)
                     instance.setVariableUInt8("clamped_by_pos", 0)
@@ -2635,35 +2311,20 @@ class initAgentPopulations(pyflamegpu.HostFunction):
 # Add function callback to INIT functions for population generation
 initialAgentPopulation = initAgentPopulations()
 model.addInitFunction(initialAgentPopulation)
-# WARNING: MacroProperties have getters but no setters, meaning they are automatically updated here
-def resetMacroProperties(self, FLAMEGPU):
-    global BOUNDARY_CONC_INIT_MULTI, BOUNDARY_CONC_FIXED_MULTI
-    bcim = FLAMEGPU.environment.getMacroPropertyFloat("BOUNDARY_CONC_INIT_MULTI")
-    bcfm = FLAMEGPU.environment.getMacroPropertyFloat("BOUNDARY_CONC_FIXED_MULTI")
-    for i in range(len(BOUNDARY_CONC_INIT_MULTI)):
-        for j in range(len(BOUNDARY_CONC_INIT_MULTI[i])):
-            bcim[i][j] = BOUNDARY_CONC_INIT_MULTI[i][j]
-    for i in range(len(BOUNDARY_CONC_FIXED_MULTI)):
-        for j in range(len(BOUNDARY_CONC_FIXED_MULTI[i])):
-            bcfm[i][j] = BOUNDARY_CONC_FIXED_MULTI[i][j]
-    print("Reseting MacroProperties")
-    print(BOUNDARY_CONC_INIT_MULTI)
-    print(BOUNDARY_CONC_FIXED_MULTI)
-    return
-# Initialize the MacroProperties
-class initMacroProperties(pyflamegpu.HostFunction):
+
+
+class InitializeConcentrations(pyflamegpu.HostFunction):
+    """Expose the initial field to any readers before the first transport step."""
+
     def run(self, FLAMEGPU):
-        global INIT_ECM_CONCENTRATION_VALS, ECM_POPULATION_SIZE, N_SPECIES
-        resetMacroProperties(self, FLAMEGPU)
         c_sp_macro = FLAMEGPU.environment.getMacroPropertyFloat("C_SP_MACRO")
         for i in range(ECM_POPULATION_SIZE):
             for j in range(N_SPECIES):
                 c_sp_macro[j][i] = INIT_ECM_CONCENTRATION_VALS[j]
 
-        return
 
-initialMacroProperties = initMacroProperties()
-model.addInitFunction(initialMacroProperties)
+initial_concentrations = InitializeConcentrations()
+model.addInitFunction(initial_concentrations)
 
 # ++==================================================================++
 # ++ Step functions                                                    |
@@ -3019,22 +2680,6 @@ class ReportFAMetrics(pyflamegpu.HostFunction):
 
                           
 
-class UpdateBoundaryConcentrationMulti(pyflamegpu.HostFunction):
-    def __init__(self):
-        super().__init__()
-
-    def run(self, FLAMEGPU):
-        global BOUNDARY_CONC_INIT_MULTI, BOUNDARY_CONC_FIXED_MULTI
-        stepCounter = FLAMEGPU.getStepCounter() + 1
-        if stepCounter == (1 if MULTISCALE_DIFFUSION else 2):  # new solver holds initial BCs for exactly one parent interval
-            print("====== CONCENTRATION MULTI BOUNDARY CONDITIONS SET  ======")
-            print("Initial concentration boundary conditions [+X,-X,+Y,-Y,+Z,-Z]: ", BOUNDARY_CONC_INIT_MULTI)
-            print("Fixed concentration boundary conditions [+X,-X,+Y,-Y,+Z,-Z]: ", BOUNDARY_CONC_FIXED_MULTI)
-            for i in range(len(BOUNDARY_CONC_INIT_MULTI)):
-                for j in range(len(BOUNDARY_CONC_INIT_MULTI[i])):
-                    BOUNDARY_CONC_INIT_MULTI[i][j] = -1.0
-            resetMacroProperties(self, FLAMEGPU)
-            
 class UpdateAgentCount(pyflamegpu.HostFunction): # if cells proliferate, N_CELLS must be updated
     def __init__(self):
         super().__init__()
@@ -3044,10 +2689,6 @@ class UpdateAgentCount(pyflamegpu.HostFunction): # if cells proliferate, N_CELLS
 
 
 
-
-if INCLUDE_DIFFUSION:
-    ubcm = UpdateBoundaryConcentrationMulti()
-    model.addStepFunction(ubcm)
 
 if INCLUDE_CELLS:
     if INCLUDE_CELL_CYCLE:
@@ -3096,39 +2737,8 @@ if INCLUDE_FOCAL_ADHESIONS:
   the variant at the appropriate point in its schedule.
 """
 
-def _add_multiscale_diffusion_layers():
-    """Prepare rates once, advance all clocks, commit the field and credit cells."""
-    engine = _DIFFUSION_ENGINE
-    model.newLayer("L5_Diffusion_Prepare").addAgentFunction("ECM", "multiscale_ecm_diffusion_prepare")
-    if engine["exchange_check"] is not None:
-        model.newLayer("L5_Exchange_Rates").addAgentFunction("CELL", "multiscale_cell_exchange")
-        model.newLayer("L5_Check_Rates").addHostFunction(engine["exchange_check"])
-    if not all(engine["nested"]):
-        # Nested groups publish their own snapshots. Only a one-step group
-        # needs the parent to broadcast its input.
-        model.newLayer("L5_Diffusion_Publish").addAgentFunction("ECM", "multiscale_ecm_diffusion_output")
-    for group_index, group in enumerate(engine["groups"]):
-        if group.substeps > 1:
-            loggers = engine.get("debug_loggers", {}).get(group_index)
-            if loggers:
-                model.newLayer(f"L5_Diffusion_Debug_Start_{group_index}").addHostFunction(loggers[0])
-            model.newLayer(f"L5_Diffusion_Group_{group_index}").addSubModel(engine["submodels"][group_index])
-            if loggers:
-                model.newLayer(f"L5_Diffusion_Debug_End_{group_index}").addHostFunction(loggers[1])
-        else:
-            # Groups are formed by substep count, so there is at most one
-            # single-step group. Independent species share this input snapshot.
-            model.newLayer(f"L5_Diffusion_Group_{group_index}").addAgentFunction("ECM", "multiscale_ecm_diffusion_step")
-            model.newLayer("L5_Diffusion_Check").addHostFunction(engine["stability_check"])
-    model.newLayer("L5_Diffusion_Commit").addAgentFunction("ECM", "multiscale_ecm_diffusion_commit")
-    if engine["exchange_check"] is not None:
-        model.newLayer("L5_Exchange_Account").addAgentFunction("CELL", "multiscale_cell_account")
-        model.newLayer("L5_Check_Account").addHostFunction(engine["exchange_check"])
-
-
 def _build_default_layers():
-    # L0: VASC concentration update — runs BEFORE L1 so the ECM grid message
-    # (broadcast in L1) already reflects the VASC-imposed concentration floor.
+    # Apply vascular supply before recruitment and transport.
     if INCLUDE_VASCULARIZATION:
         model.newLayer("L0_VASC_Bucket_Locations").addAgentFunction("VASC", "vasc_bucket_location_data")
         model.newLayer("L0_VASC_Csp_Update").addAgentFunction("VASC", "vasc_Csp_update")
@@ -3137,16 +2747,9 @@ def _build_default_layers():
         if INCLUDE_CELLS and INCLUDE_VASCULAR_CELL_RECRUITMENT:
             model.newLayer("L0_VASC_Cell_Spawn").addAgentFunction("VASC", "vasc_ecm_cell_spawn")
 
-    if MULTISCALE_DIFFUSION:
-        # Array3D producers append within a parent step, so pin before the one
-        # L1 broadcast instead of attempting to overwrite the same message.
-        model.newLayer("L0_ECM_Diffusion_Boundary").addAgentFunction("ECM", "ecm_boundary_concentration_conditions")
     # L1: Agent_Locations
     model.newLayer("L1_Agent_Locations").addAgentFunction("BCORNER", "bcorner_output_location_data")
-    # The ECM message carries both concentration data and mechanical state.
-    # Moving-boundary ECM mechanics (and VASC advection) need it even when
-    # soluble-factor diffusion is disabled.
-    if INCLUDE_DIFFUSION or MOVING_BOUNDARIES:
+    if MOVING_BOUNDARIES or (INCLUDE_DIFFUSION and INCLUDE_CELLS):
         model.Layer("L1_Agent_Locations").addAgentFunction("ECM", "ecm_grid_location_data")
     if INCLUDE_CELLS:
         model.Layer("L1_Agent_Locations").addAgentFunction("CELL", "cell_spatial_location_data")
@@ -3160,8 +2763,6 @@ def _build_default_layers():
         model.newLayer("L1_FNODE_Locations_2").addAgentFunction("FNODE", "fnode_bucket_location_data")
 
     # L2: Boundary_Interactions
-    if INCLUDE_DIFFUSION and not MULTISCALE_DIFFUSION:
-        model.newLayer("L2_ECM_Boundary_Interactions").addAgentFunction("ECM", "ecm_boundary_concentration_conditions")
     if INCLUDE_FIBRE_NETWORK:
         model.newLayer("L2_FNODE_Boundary_Interactions").addAgentFunction("FNODE", "fnode_boundary_interaction")
     if INCLUDE_FIBRE_NETWORK and INCLUDE_CELLS and INCLUDE_NETWORK_REMODELING:
@@ -3170,39 +2771,19 @@ def _build_default_layers():
         model.newLayer("L2_FNODE_Remodel_Apply").addAgentFunction("FNODE", "fnode_apply_remodel_updates")
         model.newLayer("L2_FNODE_Update_Links").addAgentFunction("FNODE", "fnode_update_links")
 
-    # A parent must receive its full exchange before division or death.
-    aggregate = DIFFUSION_AGGREGATE_EXCHANGE
-
-    def add_cell_cycle_layers():
-        if INCLUDE_CELLS and INCLUDE_CELL_CYCLE:
-            model.newLayer("L3_Cell_MaxID_Update").addAgentFunction("CELL", "cell_MaxID_update")
-            model.newLayer("L3_Cell_Cycle").addAgentFunction("CELL", "cell_cycle")
-            if INCLUDE_FOCAL_ADHESIONS:
-                model.newLayer("L3_Cell_Bucket_PostCycle").addAgentFunction("CELL", "cell_bucket_location_data")
-                model.newLayer("L3_FOCAD_PostCycle_Update").addAgentFunction("FOCAD", "focad_post_cycle_update")
-
-    if not aggregate:
-        if INCLUDE_CELLS and INCLUDE_DIFFUSION:
-            model.newLayer("L3_Metabolism").addAgentFunction("CELL", "cell_ecm_interaction_metabolism")
-        add_cell_cycle_layers()
+    if MOVING_BOUNDARIES:
+        model.newLayer("L3_ECM_Mechanics").addAgentFunction("ECM", "ecm_ecm_interaction")
     if INCLUDE_DIFFUSION:
-        # L4_ECM_Csp_Update
-        model.newLayer("L4_ECM_Csp_Update").addAgentFunction("ECM", "ecm_Csp_update")
-        if HETEROGENEOUS_DIFFUSION and INCLUDE_FIBRE_NETWORK:
-            model.newLayer("L4_ECM_Dsp_Update").addAgentFunction("ECM", "ecm_Dsp_update")
-        if INCLUDE_CELLS and (ORGANOID_ASSAY or MONOLAYER_ASSAY) and INCLUDE_LUMEN and HETEROGENEOUS_DIFFUSION:
-            model.newLayer("L4_ECM_Dsp_Lumen_Update").addAgentFunction("ECM", "ecm_Dsp_lumen_update")
-    # ECM spring/damping forces run once on the parent clock. In compatibility
-    # mode this function also performs the historical concentration update.
-    if INCLUDE_DIFFUSION or MOVING_BOUNDARIES:
-        model.newLayer("L5_Diffusion").addAgentFunction("ECM", "ecm_ecm_interaction")
-    if MULTISCALE_DIFFUSION:
-        _add_multiscale_diffusion_layers()
-    if aggregate:
-        add_cell_cycle_layers()
-    if INCLUDE_DIFFUSION:
-        # L6_Diffusion_Boundary (called twice to ensure concentration at boundaries is properly shown visually)
-        model.newLayer("L6_Diffusion_Boundary").addAgentFunction("ECM", "ecm_boundary_concentration_conditions")
+        _DIFFUSION_ENGINE.add_layers()
+
+    # Credit the parent before division or death.
+    if INCLUDE_CELLS and INCLUDE_CELL_CYCLE:
+        model.newLayer("L6_Cell_MaxID_Update").addAgentFunction("CELL", "cell_MaxID_update")
+        model.newLayer("L6_Cell_Cycle").addAgentFunction("CELL", "cell_cycle")
+        if INCLUDE_FOCAL_ADHESIONS:
+            model.newLayer("L6_Cell_Bucket_PostCycle").addAgentFunction("CELL", "cell_bucket_location_data")
+            model.newLayer("L6_FOCAD_PostCycle_Update").addAgentFunction("FOCAD", "focad_post_cycle_update")
+
     if INCLUDE_FIBRE_NETWORK:
         # L7_Fibre_Network Mechanical interactions
         model.newLayer("L7_FNODE_Repulsion").addAgentFunction("FNODE", "fnode_fnode_spatial_interaction")
@@ -3256,19 +2837,20 @@ def _build_default_layers():
             # Refresh the ECM Array3D after ecm_move.  Otherwise vasc_move
             # consumes the pre-force/pre-move velocity broadcast in L1.
             model.newLayer("L8_ECM_Locations_Post_Move").addAgentFunction(
-                "ECM", "multiscale_ecm_velocity_output" if MULTISCALE_DIFFUSION else "ecm_grid_location_data")
+                "ECM", "multiscale_ecm_velocity_output")
             model.newLayer("L8_VASC_Movement").addAgentFunction("VASC", "vasc_move")
 
 
-_VARIANT_CONTEXT.add_multiscale_diffusion_layers = _add_multiscale_diffusion_layers
+if INCLUDE_DIFFUSION:
+    _VARIANT_CONTEXT.add_multiscale_diffusion_layers = _DIFFUSION_ENGINE.add_layers
 if _ACTIVE_VARIANT is not None:
     print(f"[VARIANT] Calling configure_layers for variant '{_VARIANT_NAME}'")
     _ACTIVE_VARIANT.configure_layers(_VARIANT_CONTEXT)
 else:
     _build_default_layers()
 
-if MULTISCALE_DIFFUSION and not model.hasLayer("L5_Diffusion_Commit"):
-    raise ValueError("A custom configure_layers() must call ctx.add_multiscale_diffusion_layers() after C_sp/D_sp preparation")
+if INCLUDE_DIFFUSION and not model.hasLayer("L5_Diffusion_Commit"):
+    raise ValueError("A custom configure_layers() must call ctx.add_multiscale_diffusion_layers()")
 
 # ++==================================================================++
 # ++ Logging                                                           |
@@ -3519,21 +3101,8 @@ else:
           f"Stepping={SIMULATION_TIME:.4f}s ({len(_step_times)} steps), "
           f"ExitFunctions={EXIT_FUNCTIONS_TIME:.4f}s ---")
 print("[DIAG] simulation.simulate() completed")
-if MULTISCALE_DIFFUSION and not ENSEMBLE:
-    MODEL_CONFIG.DIFFUSION_STATISTICS = []
-    for _index, _group in enumerate(DIFFUSION_GROUPS):
-        _condition = _DIFFUSION_ENGINE["conditions"].get(_index)
-        _calls = _condition.calls if _condition else len(_step_times)
-        _executed = _condition.executed if _condition else _calls
-        _planned = _calls * _group.substeps
-        _exits = _condition.early_exits if _condition else 0
-        _roundoff = _condition.roundoff_stops if _condition else 0
-        MODEL_CONFIG.DIFFUSION_STATISTICS.append(dict(
-            species=list(_group.species), planned=_planned, executed=_executed,
-            early_exits=_exits, roundoff_stops=_roundoff))
-        if _group.early_exit:
-            print(f"[DIFFUSION] species={list(_group.species)} executed={_executed}/{_planned} "
-                  f"early_exits={_exits}/{_calls} roundoff_stops={_roundoff}")
+if INCLUDE_DIFFUSION and not ENSEMBLE:
+    MODEL_CONFIG.DIFFUSION_STATISTICS = _DIFFUSION_ENGINE.statistics()
 
 
 if pyflamegpu.VISUALISATION and VISUALISATION and not ENSEMBLE:

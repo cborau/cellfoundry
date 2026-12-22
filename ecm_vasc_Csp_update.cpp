@@ -14,11 +14,11 @@
  *   - Environment macro property: C_SP_MACRO (shared concentration buffer)
  *
  * Outputs:
- *   - Updated agent C_sp[N_SPECIES] (so the L1 ECM broadcast reflects VASC influence)
- *   - Updated C_SP_MACRO[species][grid_lin_id] (so L4 ecm_Csp_update preserves the floor)
+ *   - Updated agent C_sp[N_SPECIES] and cached floors for active diffusion
+ *   - Updated C_SP_MACRO[species][grid_lin_id] (for vascular recruitment)
  *
  * Notes:
- *   Must run after vasc_spatial_location_data and before the L1 ECM broadcast.
+ *   Must run after vasc_spatial_location_data before recruitment and transport.
  *   Each ECM agent writes only to its own grid_lin_id slot, so no write conflicts.
  */
 FLAMEGPU_AGENT_FUNCTION(ecm_vasc_Csp_update, flamegpu::MessageSpatial3D, flamegpu::MessageNone) {
@@ -70,7 +70,7 @@ FLAMEGPU_AGENT_FUNCTION(ecm_vasc_Csp_update, flamegpu::MessageSpatial3D, flamegp
     }
 
 
-    if (FLAMEGPU->environment.getProperty<unsigned int>("MULTISCALE_DIFFUSION")) {
+    if (FLAMEGPU->environment.getProperty<unsigned int>("INCLUDE_DIFFUSION")) {
         // Rebuild the source cache even when no live vessel remains nearby.
         // Transport reapplies it internally without stepping any VASC agent.
         for (int i = 0; i < N_SPECIES; ++i)
@@ -82,7 +82,7 @@ FLAMEGPU_AGENT_FUNCTION(ecm_vasc_Csp_update, flamegpu::MessageSpatial3D, flamegp
             if (max_vasc_C_sp[i] > C_sp[i]) {
                 // Update the per-agent variable so the L1 broadcast reflects VASC influence
                 FLAMEGPU->setVariable<float, N_SPECIES>("C_sp", i, max_vasc_C_sp[i]);
-                // Also update the macro buffer so L4 ecm_Csp_update preserves the floor
+                // Also update the macro buffer for vascular recruitment
                 C_SP_MACRO[i][grid_lin_id].exchange(max_vasc_C_sp[i]);
             }
         }

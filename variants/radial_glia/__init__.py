@@ -19,13 +19,10 @@ Key additions versus the base model:
 
 Layer sequence (full, with inserted layers):
   L1   cell_spatial_location_data   ← OVERRIDE
-  L2   ECM boundary conditions
-  L2b  cell_cycle                   ← OVERRIDE (RG variant)
-  L3   cell_ecm_interaction_metabolism
-  L3b  cell_rg_differentiation      ← NEW
-  L4   ECM Csp update
-  L5   ECM-ECM diffusion
-  L6   ECM boundary (second call)
+  L2   cell_cycle                   ← OVERRIDE (RG variant)
+  L3   moving grid mechanics
+  L5   CELL exchange and diffusion
+  L6   cell_rg_differentiation
   L6b  cell_rg_polarity_update      ← NEW
   L7   cell_cell_interaction        ← OVERRIDE
        cell_stress_state_update
@@ -275,85 +272,26 @@ PARAM_DEFAULTS = {
 def configure_layers(ctx):
     """Full RG schedule; division intentionally precedes metabolism."""
     model, config = ctx.model, ctx.config
-    # --- Convenience flags (effective configuration) -----------------------------
-    INCLUDE_DIFFUSION           = config.get("INCLUDE_DIFFUSION",          True)
-    INCLUDE_CELLS               = config.get("INCLUDE_CELLS",              True)
-    INCLUDE_CELL_CELL_INTERACTION = config.get("INCLUDE_CELL_CELL_INTERACTION", True)
-    INCLUDE_CELL_CYCLE          = config.get("INCLUDE_CELL_CYCLE",         False)
-    INCLUDE_VASCULARIZATION     = config.get("INCLUDE_VASCULARIZATION",    False)
-    INCLUDE_FIBRE_NETWORK       = config.get("INCLUDE_FIBRE_NETWORK",      False)
-    INCLUDE_FOCAL_ADHESIONS     = config.get("INCLUDE_FOCAL_ADHESIONS",    False)
-    INCLUDE_LUMEN               = config.get("INCLUDE_LUMEN",              False)
-    ORGANOID_ASSAY              = config.get("ORGANOID_ASSAY",             False)
-    MOVING_BOUNDARIES           = config.get("MOVING_BOUNDARIES",          False)
-    INCLUDE_VASCULAR_CELL_RECRUITMENT = config.get("INCLUDE_VASCULAR_CELL_RECRUITMENT", False)
-    INCLUDE_CELL_FNODE_REPULSION = config.get("INCLUDE_CELL_FNODE_REPULSION", False)
-    INCLUDE_NETWORK_REMODELING  = config.get("INCLUDE_NETWORK_REMODELING", False)
-    HETEROGENEOUS_DIFFUSION     = config.get("HETEROGENEOUS_DIFFUSION",    False)
-
-    # --- L0: VASC (skipped — INCLUDE_VASCULARIZATION = False) ---
-
-    if config.get("MULTISCALE_DIFFUSION"):
-        model.newLayer("L0_ECM_Diffusion_Boundary").addAgentFunction("ECM", "ecm_boundary_concentration_conditions")
-
-    # --- L1: Agent locations ---
+    # This variant requires both CELL and diffusion (see validate_config).
     model.newLayer("L1_Agent_Locations").addAgentFunction("BCORNER", "bcorner_output_location_data")
-    # ECM messages carry mechanical state as well as concentrations.
-    if INCLUDE_DIFFUSION or MOVING_BOUNDARIES:
-        model.Layer("L1_Agent_Locations").addAgentFunction("ECM", "ecm_grid_location_data")
-    if INCLUDE_CELLS:
-        model.Layer("L1_Agent_Locations").addAgentFunction("CELL", "cell_spatial_location_data")
+    model.Layer("L1_Agent_Locations").addAgentFunction("ECM", "ecm_grid_location_data")
+    model.Layer("L1_Agent_Locations").addAgentFunction("CELL", "cell_spatial_location_data")
+    if config["INCLUDE_CELL_CYCLE"]:
+        # Newborn cells participate in exchange in their first interval.
+        model.newLayer("L2_Cell_Cycle").addAgentFunction("CELL", "cell_cycle")
+    if config["MOVING_BOUNDARIES"]:
+        model.newLayer("L3_ECM_Mechanics").addAgentFunction("ECM", "ecm_ecm_interaction")
+    ctx.add_multiscale_diffusion_layers()
+    model.newLayer("L6_RG_Differentiation").addAgentFunction("CELL", "cell_rg_differentiation")
+    model.newLayer("L6b_RG_Polarity_Update").addAgentFunction("CELL", "cell_rg_polarity_update")
 
-    # --- L2: Boundary interactions ---
-    if INCLUDE_DIFFUSION and not config.get("MULTISCALE_DIFFUSION"):
-        model.newLayer("L2_ECM_Boundary_Interactions").addAgentFunction("ECM", "ecm_boundary_concentration_conditions")
-
-    # --- L2b: Cell cycle (override enabled; runs before metabolism so newly born
-    #          cells are metabolised in the same step they are created) ---
-    if INCLUDE_CELLS and INCLUDE_CELL_CYCLE:
-        model.newLayer("L2b_Cell_Cycle").addAgentFunction("CELL", "cell_cycle")
-
-    # --- L3: Metabolism ---
-    aggregate = config.get("DIFFUSION_AGGREGATE_EXCHANGE", False)
-    if INCLUDE_CELLS and INCLUDE_DIFFUSION and not aggregate:
-        model.newLayer("L3_Metabolism").addAgentFunction("CELL", "cell_ecm_interaction_metabolism")
-
-    # --- L3b: RG differentiation (NEW) ---
-    if INCLUDE_CELLS and not aggregate:
-        model.newLayer("L3b_RG_Differentiation").addAgentFunction("CELL", "cell_rg_differentiation")
-
-    # --- L4-L6: ECM Csp update, diffusion, boundary ---
-    if INCLUDE_DIFFUSION:
-        model.newLayer("L4_ECM_Csp_Update").addAgentFunction("ECM", "ecm_Csp_update")
-        if HETEROGENEOUS_DIFFUSION and INCLUDE_FIBRE_NETWORK:
-            model.newLayer("L4_ECM_Dsp_Update").addAgentFunction("ECM", "ecm_Dsp_update")
-    if INCLUDE_DIFFUSION or MOVING_BOUNDARIES:
-        model.newLayer("L5_Diffusion").addAgentFunction("ECM", "ecm_ecm_interaction")
-    if config.get("MULTISCALE_DIFFUSION"):
-        ctx.add_multiscale_diffusion_layers()
-    if INCLUDE_CELLS and aggregate:
-        # Differentiation must see the final field, after CELL accounting.
-        model.newLayer("L3b_RG_Differentiation").addAgentFunction("CELL", "cell_rg_differentiation")
-    if INCLUDE_DIFFUSION:
-        model.newLayer("L6_Diffusion_Boundary").addAgentFunction("ECM", "ecm_boundary_concentration_conditions")
-
-    # --- L6b: RG polarity update (NEW) ---
-    if INCLUDE_CELLS:
-        model.newLayer("L6b_RG_Polarity_Update").addAgentFunction("CELL", "cell_rg_polarity_update")
-
-    # --- L7: Cell-cell interaction and stress ---
-    if INCLUDE_CELLS and INCLUDE_CELL_CELL_INTERACTION:
+    if config["INCLUDE_CELL_CELL_INTERACTION"]:
         model.newLayer("L7_CELL_CELL_Interaction").addAgentFunction("CELL", "cell_cell_interaction")
-    if INCLUDE_CELLS:
-        model.newLayer("L7_CELL_Stress_State_Update").addAgentFunction("CELL", "cell_stress_state_update")
-
-    # --- L8: Movement ---
-    if INCLUDE_CELLS:
-        model.newLayer("L8_CELL_Movement").addAgentFunction("CELL", "cell_move")
-    if MOVING_BOUNDARIES:
+    model.newLayer("L7_CELL_Stress_State_Update").addAgentFunction("CELL", "cell_stress_state_update")
+    model.newLayer("L8_CELL_Movement").addAgentFunction("CELL", "cell_move")
+    if config["MOVING_BOUNDARIES"]:
         model.newLayer("L8_BCORNER_Movement").addAgentFunction("BCORNER", "bcorner_move")
         model.newLayer("L8_ECM_Movement").addAgentFunction("ECM", "ecm_move")
-
 
 
 def validate_config(config):

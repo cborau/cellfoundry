@@ -44,6 +44,35 @@ def check_crowding():
                 closed_mass_error=float(abs(field.sum() + amounts(info)[:2].sum() - 1)))
 
 
+def check_automatic_clocks():
+    """The CFL budget alone triggers checks. Only the settled group stops."""
+    initial = np.ones((3, 3, 3, 3))
+    # 128 cells share a supplied node. Their uptake totals 2 units/s. The
+    # second species decays everywhere. All cells compete for the third,
+    # with only one unit in their voxel and no diffusion to refill it.
+    cells = [dict(position=(0, 1, 1), radius=UNIT_RADIUS, k_consumption=[1 / 64, 0, 1 / 64])
+             for _ in range(128)]
+    field, info = run_gpu(initial, [60, 30, 0], [1] * 3, 1, None, 2, cells=cells,
+                          fixed=[[-1, 1, -1, -1, -1, -1], [-1] * 6, [-1] * 6],
+                          decay=[0, 1, 0])
+    assert info["substeps"] == [400, 200, 1], info
+    assert info["actual_substeps"] == [[100, 200, 1]] * 2
+    assert not any(info["roundoff_stops"])
+    np.testing.assert_array_equal(field[0], initial[0])
+    np.testing.assert_allclose(field[1], math.exp(-2), rtol=2e-5)
+    remaining = initial[2].copy()
+    remaining[0, 1, 1] = (1 + 128 / 64) ** -2
+    np.testing.assert_allclose(field[2], remaining, rtol=2e-6)
+    np.testing.assert_allclose(amounts(info)[:, 0], 1 / 32, rtol=1e-6)
+    np.testing.assert_array_equal(amounts(info)[:, 1], 0)
+    np.testing.assert_allclose(amounts(info)[:, 2], (1 - 1 / 9) / 128, rtol=2e-6)
+    error = abs(float(field[2, 0, 1, 1] + amounts(info)[:, 2].sum()) - 1)
+    assert error < 2e-6
+    return dict(planned=info["substeps"], executed=info["actual_substeps"],
+                cells=len(cells), supplied_uptake=float(amounts(info)[:, 0].sum()),
+                closed_voxel=float(field[2, 0, 1, 1]), closed_mass_error=error)
+
+
 def check_depletion():
     """Analytic, closed, unit-volume voxel. Include a very stiff sink."""
     initial = np.zeros((1, 3, 3, 3))
@@ -142,6 +171,25 @@ def check_supply_release():
                 closed_interval_error=abs(final + uptake - 2))
 
 
+def check_exchange_balance():
+    """A small concentration drift can still account for the entire net uptake."""
+    initial = np.ones((3, 3, 3, 3))
+    initial[1:] = 0
+    args = (initial, [0] * 3, [1] * 3, 1, [0.001, 1, 1], 1)
+    cells = [unit_cell(k_consumption=[0.02, 0, 0])]
+    full, fixed = run_gpu(*args, cells=cells, early_exit=[False] * 3)
+    # Field tolerance alone would stop at 800 and add 0.00394 excess units.
+    field, info = run_gpu(*args, cells=cells, rel_tol=0.005, abs_tol=0)
+    assert info["actual_substeps"] == [[1000, 1]]
+    np.testing.assert_array_equal(field, full)
+    np.testing.assert_array_equal(amounts(info), amounts(fixed))
+    remaining = float(field[(0,) + CENTER])
+    uptake = float(amounts(info)[0, 0])
+    error = abs(remaining + uptake - 1)
+    assert error < 2e-6
+    return dict(executed=info["actual_substeps"], remaining=remaining, uptake=uptake, closed_mass_error=error)
+
+
 def check_many_species():
     """Independent clocks and non-unit voxel volumes with off-node cells."""
     initial = np.ones((5, 3, 3, 3))
@@ -169,14 +217,14 @@ def check_stopping():
     # The remaining changes together exceed the tolerance until step 800.
     args = (initial, [0] * 3, [1] * 3, 1, [0.001] * 3, 1)
     options = dict(decay=[0.02, 0.02, 0.0], rel_tol=0.005, abs_tol=0)
-    full, _ = run_gpu(*args, **options)
+    full, _ = run_gpu(*args, **options, early_exit=[False] * 3)
     early, info = run_gpu(*args, **options, early_exit=[True, False, True])
     assert info["actual_substeps"] == [[800, 1000]], info
     assert not any(info["roundoff_stops"])
     np.testing.assert_array_equal(early[1:], full[1:])
     relative = float(np.max(abs(early[0] / full[0] - 1)))
     assert 0 < relative < 0.005
-    # A stiff transient in one species keeps its opted-in peer running too.
+    # A transient in one species keeps all species on its clock running.
     _, transient = run_gpu(*args, early_exit=[True] * 3, decay=[0, 1, 0])
     assert transient["actual_substeps"] == [[1000]]
     # A below-ULP decay does not satisfy the analytic residual. Flag this
@@ -212,7 +260,7 @@ def benchmark(repeats):
     """Compare identical workloads with two parent steps, cold then settled."""
     initial = np.full((1, 11, 5, 5), 0.2)
     cell = dict(position=(100, 40, 40), radius=8, k_consumption=[1.0])
-    args = (initial, [1700], [20] * 3, 600, [600], 2)
+    args = (initial, [1700], [20] * 3, 600, None, 2)
     options = dict(cells=[cell], fixed=[[1, 1, -1, -1, -1, -1]])
     timings = {"fixed": [], "early": []}
     fields, stats = {}, {}
@@ -277,8 +325,8 @@ def main():
         parser.error("--repeats must be positive")
     import pyflamegpu
     results = dict(python=platform.python_version(), pyflamegpu=pyflamegpu.VERSION_FULL)
-    for test in (check_crowding, check_depletion, check_mixed_exchange, check_supplied_voxels,
-                 check_supply_release, check_many_species, check_stopping, check_guards):
+    for test in (check_crowding, check_automatic_clocks, check_depletion, check_mixed_exchange, check_supplied_voxels,
+                 check_supply_release, check_exchange_balance, check_many_species, check_stopping, check_guards):
         results[test.__name__] = test()
         print(f"Passed {test.__name__}", flush=True)
     if args.benchmark:

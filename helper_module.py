@@ -2828,12 +2828,15 @@ class ModelParameterConfig:
         diffusion_min_spacing=None,
         diffusion_cfl_safety: float = None,
         diffusion_max_substeps: int = None,
+        diffusion_early_exit: list = None,
+        diffusion_check_interval: int = 100,
+        diffusion_rel_tol: float = 1e-5,
+        diffusion_abs_tol: float = 1e-8,
         diffusion_groups: list = None,
         boundary_conc_init_multi: list = None,
         boundary_conc_fixed_multi: list = None,
         init_ecm_concentration_vals: list = None,
         init_ecm_sat_concentration_vals: list = None,
-        unstable_diffusion: bool = None,
         # Cells
         include_cells: bool = None,
         include_cell_orientation: bool = None,
@@ -2975,12 +2978,6 @@ class ModelParameterConfig:
         show_plots: bool = None,
         save_data_to_file: bool = None,
         res_path: str = None,
-        # Append new options to preserve existing positional arguments.
-        diffusion_aggregate_exchange: bool = False,
-        diffusion_early_exit: list = None,
-        diffusion_check_interval: int = 100,
-        diffusion_rel_tol: float = 1e-5,
-        diffusion_abs_tol: float = 1e-8,
         **kwargs,
     ):
         self.SAVE_EVERY_N_STEPS = save_every_n_steps
@@ -3055,7 +3052,6 @@ class ModelParameterConfig:
         self.DIFFUSION_MIN_SPACING = diffusion_min_spacing
         self.DIFFUSION_CFL_SAFETY = diffusion_cfl_safety
         self.DIFFUSION_MAX_SUBSTEPS = diffusion_max_substeps
-        self.DIFFUSION_AGGREGATE_EXCHANGE = diffusion_aggregate_exchange
         self.DIFFUSION_EARLY_EXIT = diffusion_early_exit
         self.DIFFUSION_CHECK_INTERVAL = diffusion_check_interval
         self.DIFFUSION_REL_TOL = diffusion_rel_tol
@@ -3065,7 +3061,6 @@ class ModelParameterConfig:
         self.BOUNDARY_CONC_FIXED_MULTI = boundary_conc_fixed_multi
         self.INIT_ECM_CONCENTRATION_VALS = init_ecm_concentration_vals
         self.INIT_ECM_SAT_CONCENTRATION_VALS = init_ecm_sat_concentration_vals
-        self.UNSTABLE_DIFFUSION = unstable_diffusion
         self.INCLUDE_CELLS = include_cells
         self.INCLUDE_CELL_ORIENTATION = include_cell_orientation
         self.INCLUDE_CELL_CELL_INTERACTION = include_cell_cell_interaction
@@ -3254,15 +3249,11 @@ class ModelParameterConfig:
             coeff_text = (
                 "unknown" if self.DIFFUSION_COEFF_MULTI is None else self.DIFFUSION_COEFF_MULTI
             )
-            unstable_text = (
-                "unknown" if self.UNSTABLE_DIFFUSION is None else self.UNSTABLE_DIFFUSION
-            )
             print(
-                "Diffusion: enabled | Species: {0} | Coefficients: {1} | Mode: {2} | Unstable: {3}".format(
+                "Diffusion: enabled | Species: {0} | Coefficients: {1} | Mode: {2}".format(
                     self.N_SPECIES,
                     coeff_text,
                     "heterogeneous" if self.HETEROGENEOUS_DIFFUSION else "homogeneous",
-                    unstable_text,
                 )
             )
         else:
@@ -3631,7 +3622,6 @@ def build_model_config_from_namespace(ns: dict) -> ModelParameterConfig:
         diffusion_min_spacing=ns.get("DIFFUSION_MIN_SPACING"),
         diffusion_cfl_safety=ns.get("DIFFUSION_CFL_SAFETY"),
         diffusion_max_substeps=ns.get("DIFFUSION_MAX_SUBSTEPS"),
-        diffusion_aggregate_exchange=ns.get("DIFFUSION_AGGREGATE_EXCHANGE", False),
         diffusion_early_exit=ns.get("DIFFUSION_EARLY_EXIT"),
         diffusion_check_interval=ns.get("DIFFUSION_CHECK_INTERVAL", 100),
         diffusion_rel_tol=ns.get("DIFFUSION_REL_TOL", 1e-5),
@@ -3643,7 +3633,6 @@ def build_model_config_from_namespace(ns: dict) -> ModelParameterConfig:
         boundary_conc_fixed_multi=ns.get("BOUNDARY_CONC_FIXED_MULTI"),
         init_ecm_concentration_vals=ns.get("INIT_ECM_CONCENTRATION_VALS"),
         init_ecm_sat_concentration_vals=ns.get("INIT_ECM_SAT_CONCENTRATION_VALS"),
-        unstable_diffusion=ns.get("UNSTABLE_DIFFUSION"),
         include_cells=ns.get("INCLUDE_CELLS"),
         include_cell_orientation=ns.get("INCLUDE_CELL_ORIENTATION"),
         include_cell_cell_interaction=ns.get("INCLUDE_CELL_CELL_INTERACTION"),
@@ -4393,7 +4382,7 @@ def create_u_shaped_scalar_profile(
 
 
 # Fixed species diffusion clocks
-# GPU host functions, model construction, and layers remain in model.py.
+# GPU registration and layer scheduling live in multiscale_diffusion.py.
 
 @dataclass(frozen=True)
 class DiffusionGroup:
@@ -4438,8 +4427,10 @@ def plan_diffusion(time_step, time_steps, coefficients, spacing, *,
     size = len(coefficients)
     if not size:
         raise ValueError("At least one diffusing species is required")
+    if time_steps is None:
+        time_steps = [time_step] * size
     if early_exit is None:
-        early_exit = [False] * size
+        early_exit = [True] * size
     if (not isinstance(early_exit, (list, tuple)) or len(early_exit) != size
             or any(not isinstance(flag, bool) for flag in early_exit)):
         raise ValueError("DIFFUSION_EARLY_EXIT must be None or one boolean per species")
@@ -4461,7 +4452,7 @@ def plan_diffusion(time_step, time_steps, coefficients, spacing, *,
     for species, (requested, diffusion) in enumerate(zip(time_steps, bounds)):
         stable = safety / (2 * diffusion * inverse_spacing) if diffusion else math.inf
         count = substep_count(time_step, min(requested, stable), max_substeps)
-        # A fixed-clock species must never finish early because a peer opted in.
+        # Keep species requiring the full transient on their own clock.
         eligible = early_exit[species] and count > check_interval
         groups.setdefault((count, eligible), []).append(species)
     return tuple(DiffusionGroup(tuple(indices), count, time_step / count, eligible)
@@ -4499,13 +4490,9 @@ def expected_min_diffusion_spacing(ns):
 def validate_diffusion_parameters(ns):
     """Validate after JSON/variant overrides, before constructing GPU schemas."""
     size = ns["N_SPECIES"]
-    if not isinstance(ns.get("DIFFUSION_AGGREGATE_EXCHANGE", False), bool):
-        raise ValueError("DIFFUSION_AGGREGATE_EXCHANGE must be a boolean")
     for key, default in (("DIFFUSION_REL_TOL", 1e-5), ("DIFFUSION_ABS_TOL", 1e-8)):
         _nonnegative([ns.get(key, default)], 1, key)
-    if ns.get("DIFFUSION_AGGREGATE_EXCHANGE"):
-        if not ns.get("INCLUDE_CELLS"):
-            raise ValueError("DIFFUSION_AGGREGATE_EXCHANGE requires INCLUDE_CELLS")
+    if ns.get("INCLUDE_CELLS"):
         for key in ("INIT_CELL_CONSUMPTION_RATES", "INIT_CELL_PRODUCTION_RATES",
                     "INIT_CELL_REACTION_RATES"):
             _nonnegative(ns[key], size, key)
@@ -4544,7 +4531,7 @@ def validate_diffusion_parameters(ns):
     if any(lower > initial * (1 + 1e-12) for lower, initial in zip(minimum_spacing, spacing)):
         raise ValueError("DIFFUSION_MIN_SPACING cannot exceed the initial grid spacing")
     spacing = minimum_spacing
-    return plan_diffusion(ns["TIME_STEP"], ns["TIME_STEP_DIFFUSION"],
+    return plan_diffusion(ns["TIME_STEP"], ns.get("TIME_STEP_DIFFUSION"),
                           ns["DIFFUSION_COEFF_MULTI"], spacing,
                           safety=ns["DIFFUSION_CFL_SAFETY"],
                           max_substeps=ns["DIFFUSION_MAX_SUBSTEPS"],

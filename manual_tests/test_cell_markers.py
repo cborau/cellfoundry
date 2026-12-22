@@ -35,7 +35,7 @@ class MarkerTutorialTests(unittest.TestCase):
 
     def test_whole_generic_schedule_is_preserved_before_marker_lifecycle(self):
         flags = dict(INCLUDE_VASCULARIZATION=True, INCLUDE_VASCULAR_CELL_RECRUITMENT=True,
-                     INCLUDE_DIFFUSION=True, MULTISCALE_DIFFUSION=True, MONOLAYER_ASSAY=False,
+                     INCLUDE_DIFFUSION=True, MONOLAYER_ASSAY=False,
                      MOVING_BOUNDARIES=True, INCLUDE_CELLS=True, INCLUDE_FOCAL_ADHESIONS=True,
                      ORGANOID_ASSAY=True, INCLUDE_LUMEN=True, INCLUDE_FIBRE_NETWORK=True,
                      INCLUDE_NETWORK_REMODELING=True, INCLUDE_CELL_CYCLE=True,

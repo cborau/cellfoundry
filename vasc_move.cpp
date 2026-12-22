@@ -38,7 +38,7 @@ FLAMEGPU_AGENT_FUNCTION(vasc_move, flamegpu::MessageArray3D, flamegpu::MessageNo
     const float COORD_BOUNDARY_Z_POS = FLAMEGPU->environment.getProperty<float>("COORDS_BOUNDARIES", 4);
     const float COORD_BOUNDARY_Z_NEG = FLAMEGPU->environment.getProperty<float>("COORDS_BOUNDARIES", 5);
 
-    // Map continuous position to nearest ECM grid index (same formula as cell_ecm_interaction_metabolism.cpp)
+    // Map continuous position to nearest ECM grid index
     int grid_i = (int)roundf(((agent_x - COORD_BOUNDARY_X_NEG) / (COORD_BOUNDARY_X_POS - COORD_BOUNDARY_X_NEG)) * (float)(Nx - 1));
     int grid_j = (int)roundf(((agent_y - COORD_BOUNDARY_Y_NEG) / (COORD_BOUNDARY_Y_POS - COORD_BOUNDARY_Y_NEG)) * (float)(Ny - 1));
     int grid_k = (int)roundf(((agent_z - COORD_BOUNDARY_Z_NEG) / (COORD_BOUNDARY_Z_POS - COORD_BOUNDARY_Z_NEG)) * (float)(Nz - 1));

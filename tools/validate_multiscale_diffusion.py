@@ -7,7 +7,6 @@ specialized in memory: it never changes N, N_SPECIES, or checked-in sources.
 """
 
 import argparse
-import ast
 import json
 import math
 from pathlib import Path
@@ -21,25 +20,13 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from helper_module import plan_diffusion, validate_diffusion_parameters
-from helper_module import reject_trial
 
 
-def load_production_wiring(model, ns):
-    """Load model.py definitions without importing its executable simulation.
-
-    AST extraction selects unmodified production functions and host classes;
-    the test does not maintain a second diffusion scheduler.
-    """
+def build_test_engine(model, ns):
+    """Run the production scheduler with the test grid's array extents."""
     import pyflamegpu
-    names = {"CheckDiffusionStability", "CheckCellExchange", "DiffusionSubmodelDebug", "ExitAfterDiffusionSubsteps",
-             "_new_diffusion_message", "_register_multiscale_diffusion",
-             "_add_multiscale_diffusion_layers"}
-    tree = ast.parse((ROOT / "model.py").read_text(encoding="utf-8"))
-    definitions = [node for node in tree.body
-                   if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
-    assert len(definitions) == len(names)
-    namespace = dict(pyflamegpu=pyflamegpu, math=math, model=model, reject_trial=reject_trial)
-    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(ROOT / "model.py"), "exec"), namespace)
+    from multiscale_diffusion import DiffusionEngine
+
     # Tests use small independent grids/species counts. Only this test adapter
     # substitutes literal dimensions in memory; production uses ordinary files
     # synchronized by check_hard_coded_values.py.
@@ -48,9 +35,7 @@ def load_production_wiring(model, ns):
         return agent.newRTCFunction(name, code)
 
     with patch.object(pyflamegpu.AgentDescription, "newRTCFunctionFile", test_rtc_file):
-        engine = namespace["_register_multiscale_diffusion"](model, ns)
-    namespace["_DIFFUSION_ENGINE"] = engine
-    return namespace["_add_multiscale_diffusion_layers"], engine
+        return DiffusionEngine(model, ns)
 
 
 def specialize_test_source(filename, species_count, population_size):
@@ -62,9 +47,9 @@ def specialize_test_source(filename, species_count, population_size):
         # rc.5 classifies one-element arrays as scalar RTC variables.
         code = re.sub(r'getVariable<float, N_SPECIES>\(("[^"]+"), i\)',
                       r'getVariable<float>(\1)', code)
-        code = re.sub(r'setVariable<float, N_SPECIES>\(("[^"]+"), i, ',
+        code = re.sub(r'setVariable<float, N_SPECIES>\(("[^"]+"), i,\s*',
                       r'setVariable<float>(\1, ', code)
-        code = re.sub(r'getProperty<(float|unsigned int)>\(("(?:DIFFUSION_ACTIVE_SPECIES|TIME_STEP_DIFFUSION|DIFFUSION_COEFF_MULTI|ECM_DEGRADATION_RATE_MULTI|DE_NOVO_PRODUCTION)"), i\)',
+        code = re.sub(r'getProperty<(float|unsigned int)>\(("(?:DIFFUSION_ACTIVE_SPECIES|DIFFUSION_COEFF_MULTI|ECM_DEGRADATION_RATE_MULTI|DE_NOVO_PRODUCTION)"), i\)',
                       r'getProperty<\1>(\2)', code)
     return code
 
@@ -122,7 +107,7 @@ def reference_step(field, coefficients, spacing, dt, decay):
 
 def run_gpu(initial, coefficients, spacing, interval, requested, steps, *,
             decay=None, fixed=None, initial_boundary=None, floors=None,
-            heterogeneous=False, actual_spacing=None, exchange=None, legacy=False,
+            heterogeneous=False, actual_spacing=None, exchange=None,
             minimum_spacing=None, save_data_to_file=False, output_dir=None,
             fnode_positions=None, fnode_search_radius=1.0, fnode_average_density=1,
             cells=None, saturation=None, de_novo=None, early_exit=None,
@@ -146,8 +131,8 @@ def run_gpu(initial, coefficients, spacing, interval, requested, steps, *,
     initial_boundary = initial_boundary if initial_boundary is not None else [[-1.0] * 6 for _ in range(size)]
     xyz_spacing = actual_spacing if actual_spacing is not None else spacing
     coupled = cells is not None
-    if coupled and (legacy or exchange is not None):
-        raise ValueError("Use either real CELL exchange or a prescribed/legacy test, never both")
+    if coupled and exchange is not None:
+        raise ValueError("Use either real CELL exchange or a prescribed test, never both")
     saturation = list(saturation) if saturation is not None else [1.0] * size
     de_novo = list(de_novo) if de_novo is not None else [0] * size
     boundaries = [value for n, h in zip(dims, xyz_spacing) for value in ((n - 1) * h, 0.0)]
@@ -158,7 +143,7 @@ def run_gpu(initial, coefficients, spacing, interval, requested, steps, *,
               MOVING_BOUNDARIES=actual_spacing is not None,
               DIFFUSION_MIN_SPACING=minimum_spacing if minimum_spacing is not None else xyz_spacing,
               INIT_ECM_CONCENTRATION_VALS=[0.0] * size, INIT_ECM_SAT_CONCENTRATION_VALS=saturation,
-              INCLUDE_CELLS=coupled, DIFFUSION_AGGREGATE_EXCHANGE=coupled,
+              INCLUDE_CELLS=coupled, INCLUDE_FIBRE_NETWORK=fnode_positions is not None, INCLUDE_LUMEN=False,
               DIFFUSION_EARLY_EXIT=early_exit, DIFFUSION_CHECK_INTERVAL=check_interval,
               DIFFUSION_REL_TOL=rel_tol, DIFFUSION_ABS_TOL=abs_tol,
               DE_NOVO_PRODUCTION=de_novo, ECM_VOXEL_VOLUME=math.prod(xyz_spacing),
@@ -181,8 +166,6 @@ def run_gpu(initial, coefficients, spacing, interval, requested, steps, *,
     env.newPropertyArrayFloat("COORDS_BOUNDARIES", boundaries)
     env.newPropertyFloat("ECM_BOUNDARY_INTERACTION_RADIUS", min(xyz_spacing) * 0.01)
     env.newMacroPropertyFloat("C_SP_MACRO", size, count)
-    for prop in ("BOUNDARY_CONC_INIT_MULTI", "BOUNDARY_CONC_FIXED_MULTI"):
-        env.newMacroPropertyFloat(prop, size, 6)
     agent = model.newAgent("ECM")
     agent.newVariableInt("grid_lin_id")
     for name in ("x", "y", "z"):
@@ -191,9 +174,6 @@ def run_gpu(initial, coefficients, spacing, interval, requested, steps, *,
         agent.newVariableUInt8(name)
     agent.newVariableArrayFloat("C_sp", size)
     agent.newVariableArrayFloat("D_sp", size)
-    agent.newVariableArrayFloat("diffusion_boundary", size, [-1.0] * size)
-    agent.newVariableArrayFloat("diffusion_vascular_floor", size, [-1.0] * size)
-    agent.newVariableUInt("diffusion_error", 0)
     if coupled:
         env.newPropertyArrayUInt("DE_NOVO_PRODUCTION", de_novo)
         env.newPropertyFloat("ECM_VOXEL_VOLUME", ns["ECM_VOXEL_VOLUME"])
@@ -204,38 +184,25 @@ def run_gpu(initial, coefficients, spacing, interval, requested, steps, *,
         cell.newVariableInt("id")
         for name in ("k_consumption", "k_production", "k_reaction", "C_sp", "M_sp"):
             cell.newVariableArrayFloat(name, size)
-    if legacy:
-        # Exercise the retained, checked-in solver too. Only specialize array
-        # extents in memory; this is the same operation as the size checker.
-        for name in ("INCLUDE_DIFFUSION", "MULTISCALE_DIFFUSION", "UNSTABLE_DIFFUSION", "DEBUG_PRINTING", "DEBUG_DIFFUSION"):
-            env.newPropertyUInt(name, 1 if name == "INCLUDE_DIFFUSION" else 0)
-        env.newPropertyFloat("EPSILON", 1e-10)
-        env.newPropertyFloat("ECM_ECM_EQUILIBRIUM_DISTANCE", spacing[0])
-    if legacy or coupled:
         env.newPropertyFloat("TIME_STEP", interval)
         agent.newVariableInt("id")
         agent.newVariableArrayFloat("C_sp_sat", size)
-        for name in ("vx", "vy", "vz", "fx", "fy", "fz", "k_elast", "d_dumping"):
+        for name in ("vx", "vy", "vz", "k_elast"):
             agent.newVariableFloat(name)
         message = model.newMessageArray3D("ecm_grid_location_message")
         message.setDimensions(*dims)
-        for name in ("id", "grid_lin_id"):
-            message.newVariableInt(name)
+        message.newVariableInt("grid_lin_id")
         for name in ("grid_i", "grid_j", "grid_k"):
             message.newVariableUInt8(name)
-        for name in ("x", "y", "z", "vx", "vy", "vz", "k_elast", "d_dumping"):
+        for name in ("x", "y", "z", "vx", "vy", "vz", "k_elast"):
             message.newVariableFloat(name)
-        for name in ("D_sp", "C_sp", "C_sp_sat"):
-            message.newVariableArrayFloat(name, size)
+        message.newVariableArrayFloat("C_sp_sat", size)
         agent.newRTCFunction("ecm_grid_location_data", specialize_test_source(
             "ecm_grid_location_data.cpp", size, count)).setMessageOutput("ecm_grid_location_message")
-        if legacy:
-            agent.newRTCFunction("ecm_ecm_interaction", specialize_test_source(
-                "ecm_ecm_interaction.cpp", size, count)).setMessageInput("ecm_grid_location_message")
-    add_layers, engine = load_production_wiring(model, ns)
+    engine = build_test_engine(model, ns)
 
     if fnode_positions is not None:
-        assert heterogeneous and not legacy
+        assert heterogeneous
         if not coupled:
             agent.newVariableInt("id")
         env.newPropertyFloat("ECM_ECM_EQUILIBRIUM_DISTANCE", fnode_search_radius)
@@ -252,14 +219,6 @@ def run_gpu(initial, coefficients, spacing, interval, requested, steps, *,
             return flamegpu::ALIVE;
         }""").setMessageOutput("fnode_test_message")
         agent.newRTCFunction("ecm_Dsp_update", specialize_test_source("ecm_Dsp_update.cpp", size, count)).setMessageInput("fnode_test_message")
-
-    class Initialize(fg.HostFunction):
-        def run(self, api):
-            for prop, vals in (("BOUNDARY_CONC_INIT_MULTI", initial_boundary), ("BOUNDARY_CONC_FIXED_MULTI", fixed)):
-                macro = api.environment.getMacroPropertyFloat(prop)
-                for s in range(size):
-                    for face in range(6):
-                        macro[s][face] = float(vals[s][face])
 
     class ParentExchange(fg.HostFunction):
         def __init__(self):
@@ -292,8 +251,7 @@ def run_gpu(initial, coefficients, spacing, interval, requested, steps, *,
                 for s, value in enumerate(item.getVariableArrayFloat("C_sp")):
                     self.macro_error = max(self.macro_error, abs(float(macro[s][index]) - value))
             self.counts = [group.substeps for group in groups]
-            self.actual_counts.append([engine["conditions"][i].last_count if g.substeps > 1 else 1
-                                       for i, g in enumerate(groups)] if not legacy else [1])
+            self.actual_counts.append([clock.condition.last_count for clock in engine.clocks])
             if save_data_to_file:
                 field = np.empty_like(initial)
                 actual_d = np.empty_like(local_d)
@@ -302,36 +260,23 @@ def run_gpu(initial, coefficients, spacing, interval, requested, steps, *,
                     field[(slice(None),) + index] = item.getVariableArrayFloat("C_sp")
                     actual_d[(slice(None),) + index] = item.getVariableArrayFloat("D_sp")
                 write_diffusion_vti(output_dir / f"ecm_data_t{self.calls:05d}.vti", field, xyz_spacing, actual_d)
-            if self.calls == 1:
-                init = api.environment.getMacroPropertyFloat("BOUNDARY_CONC_INIT_MULTI")
-                for s in range(size):
-                    for face in range(6):
-                        init[s][face] = -1.0
 
-    init, parent_exchange, finish = Initialize(), ParentExchange(), Finish()
-    model.addInitFunction(init)
+    parent_exchange, finish = ParentExchange(), Finish()
     model.newLayer("parent_exchange").addHostFunction(parent_exchange)
     if coupled:
         model.newLayer("ECM_Locations").addAgentFunction("ECM", "ecm_grid_location_data")
     if fnode_positions is not None:
         model.newLayer("FNODE_Locations").addAgentFunction("FNODE", "fnode_test_publish")
-        model.newLayer("ECM_Dsp_Update").addAgentFunction("ECM", "ecm_Dsp_update")
-    if legacy:
-        model.newLayer("legacy_publish").addAgentFunction("ECM", "ecm_grid_location_data")
-        model.newLayer("legacy_transport").addAgentFunction("ECM", "ecm_ecm_interaction")
-    else:
-        add_layers()
+    engine.add_layers()
     model.addStepFunction(finish)
     population = fg.AgentVector(agent, count)
     for linear, index in enumerate(np.ndindex(*dims)):
         item = population[linear]
         item.setVariableInt("grid_lin_id", linear)
-        if legacy or coupled or fnode_positions is not None:
+        if coupled or fnode_positions is not None:
             item.setVariableInt("id", linear + 1)
         if coupled:
             item.setVariableArrayFloat("C_sp_sat", saturation)
-        if legacy:
-            item.setVariableFloat("k_elast", 1.0)
         for name, coordinate, h in zip("xyz", index, xyz_spacing):
             item.setVariableFloat(name, coordinate * h)
         for name, coordinate in zip(("grid_i", "grid_j", "grid_k"), index):
@@ -369,7 +314,7 @@ def run_gpu(initial, coefficients, spacing, interval, requested, steps, *,
         parameters = {key: value for key, value in ns.items() if key != "DIFFUSION_GROUPS"}
         parameters.update(actual_spacing=list(xyz_spacing),
                           groups=[dict(species=group.species, substeps=group.substeps, dt=group.dt)
-                                  for group in groups], nested=engine["nested"])
+                                  for group in groups])
         (output_dir / "parameters.json").write_text(json.dumps(parameters, indent=2) + "\n", encoding="utf-8")
     simulation.getPopulationData(population)
     result = np.empty_like(initial)
@@ -396,11 +341,10 @@ def run_gpu(initial, coefficients, spacing, interval, requested, steps, *,
         cell_results.sort(key=lambda result: result["id"])
     return result, dict(parent_steps=finish.calls, substeps=finish.counts,
                         actual_substeps=finish.actual_counts, cells=cell_results,
-                        roundoff_stops=[engine["conditions"][i].roundoff_stops if g.substeps > 1 else 0
-                                        for i, g in enumerate(groups)],
+                        roundoff_stops=[clock.condition.roundoff_stops for clock in engine.clocks],
                         step_seconds=list(simulation.getElapsedTimeSteps()),
                         macro_error=finish.macro_error,
-                        groups=[list(group.species) for group in groups], nested=engine["nested"],
+                        groups=[list(group.species) for group in groups],
                         fnode_diffusivity_error=fnode_d_error if fnode_positions is not None else None)
 
 
@@ -436,15 +380,15 @@ def validate_fnode_diffusion(save_data_to_file=False, output_dir=None):
 
 
 def validate_fixed_clock_guards():
-    """Exercise direct/submodel failures and the absence of adaptive selection."""
+    """Check runtime safety for both single-step and longer clocks."""
     start = np.ones((1, 5, 5, 5))
     _, metadata = run_gpu(start, [0.1], [1, 1, 1], 0.1, [0.1], 2,
                           heterogeneous=True, actual_spacing=[1, 1, 1])
-    assert metadata["nested"] == [False] and metadata["substeps"] == [1]
+    assert metadata["actual_substeps"] == [[1], [1]]
     rejected = []
     cases = [
-        ("unsafe_parent_timestep", [0.1], 0.5, [0.5], dict(actual_spacing=[0.1] * 3), "fixed CFL bound"),
-        ("unsafe_submodel_timestep", [1.0], 0.5, [0.13], dict(actual_spacing=[0.25] * 3), "fixed CFL bound"),
+        ("unsafe_single_step", [0.1], 0.5, [0.5], dict(actual_spacing=[0.1] * 3), "fixed CFL bound"),
+        ("unsafe_multiple_steps", [1.0], 0.5, [0.13], dict(actual_spacing=[0.25] * 3), "fixed CFL bound"),
         ("coincident_neighbors", [1.0], 0.1, [0.1], dict(actual_spacing=[0, 1, 1]), "neighbor distance"),
     ]
     invalid_d = np.ones_like(start)
@@ -571,14 +515,16 @@ def validate(gpu=False, save_data_to_file=False, output_dir=None):
         error = abs(float(released[0, -1, 2, 2]) - math.exp(-0.4))
         assert error < 2e-6
         checks["vascular_floor_and_initial_boundary_release"] = {"release_error": error}
-        # Lock the stable homogeneous zero-decay legacy equation before further
-        # transport work. New boundaries/heterogeneous flux/decay intentionally
-        # have improved semantics and are validated separately above.
-        legacy_field, _ = run_case("legacy_explicit", initial, ds, spacing, 0.02, [0.02] * 3, 12, legacy=True)
-        explicit_field, _ = run_case("multiscale_explicit", initial, ds, spacing, 0.02, [0.02] * 3, 12)
-        error = float(np.max(abs(legacy_field - explicit_field)))
-        assert error < 2e-6
-        checks["stable_legacy_explicit_equivalence"] = {"linf": error}
+        # No timestep override. All three species advance once per parent step.
+        field, info = run_case("automatic_single_step", initial, ds, spacing, 0.02, None, 12)
+        expected = initial.copy()
+        coefficients = np.broadcast_to(np.array(ds)[:, None, None, None], initial.shape)
+        for _ in range(12):
+            expected = reference_step(expected, coefficients, spacing, 0.02, [0.0] * 3)
+        error = float(np.max(abs(field - expected)))
+        assert error < 2e-6 and info["actual_substeps"] == [[1]] * 12
+        checks["automatic_single_step"] = {"linf": error}
+        comparison("automatic_single_step", field, expected, spacing)
         # Temporal refinement isolates integration error from spatial error by
         # comparing with the exact exponential of this discrete Fourier mode.
         temporal_errors = []

@@ -123,7 +123,6 @@ def declare_model(ctx):
 def configure_layers(ctx):
     """Complete organoid schedule, including explicitly enabled optional features."""
     model, config = ctx.model, ctx.config
-    HETEROGENEOUS_DIFFUSION = config["HETEROGENEOUS_DIFFUSION"]
     INCLUDE_CELLS = config["INCLUDE_CELLS"]
     INCLUDE_CELL_CELL_INTERACTION = config["INCLUDE_CELL_CELL_INTERACTION"]
     INCLUDE_CELL_CYCLE = config["INCLUDE_CELL_CYCLE"]
@@ -137,11 +136,9 @@ def configure_layers(ctx):
     INCLUDE_VASCULAR_CELL_RECRUITMENT = config["INCLUDE_VASCULAR_CELL_RECRUITMENT"]
     MONOLAYER_ASSAY = config["MONOLAYER_ASSAY"]
     MOVING_BOUNDARIES = config["MOVING_BOUNDARIES"]
-    MULTISCALE_DIFFUSION = config["MULTISCALE_DIFFUSION"]
     ORGANOID_ASSAY = config["ORGANOID_ASSAY"]
 
-    # L0: VASC concentration update — runs BEFORE L1 so the ECM grid message
-    # (broadcast in L1) already reflects the VASC-imposed concentration floor.
+    # Apply vascular supply before recruitment and transport.
     if INCLUDE_VASCULARIZATION:
         model.newLayer("L0_VASC_Bucket_Locations").addAgentFunction("VASC", "vasc_bucket_location_data")
         model.newLayer("L0_VASC_Csp_Update").addAgentFunction("VASC", "vasc_Csp_update")
@@ -150,16 +147,9 @@ def configure_layers(ctx):
         if INCLUDE_CELLS and INCLUDE_VASCULAR_CELL_RECRUITMENT:
             model.newLayer("L0_VASC_Cell_Spawn").addAgentFunction("VASC", "vasc_ecm_cell_spawn")
 
-    if MULTISCALE_DIFFUSION:
-        # Array3D producers append within a parent step, so pin before the one
-        # L1 broadcast instead of attempting to overwrite the same message.
-        model.newLayer("L0_ECM_Diffusion_Boundary").addAgentFunction("ECM", "ecm_boundary_concentration_conditions")
     # L1: Agent_Locations
     model.newLayer("L1_Agent_Locations").addAgentFunction("BCORNER", "bcorner_output_location_data")
-    # The ECM message carries both concentration data and mechanical state.
-    # Moving-boundary ECM mechanics (and VASC advection) need it even when
-    # soluble-factor diffusion is disabled.
-    if INCLUDE_DIFFUSION or MOVING_BOUNDARIES:
+    if MOVING_BOUNDARIES or (INCLUDE_DIFFUSION and INCLUDE_CELLS):
         model.Layer("L1_Agent_Locations").addAgentFunction("ECM", "ecm_grid_location_data")
     if INCLUDE_CELLS:
         model.Layer("L1_Agent_Locations").addAgentFunction("CELL", "cell_spatial_location_data")
@@ -173,8 +163,6 @@ def configure_layers(ctx):
         model.newLayer("L1_FNODE_Locations_2").addAgentFunction("FNODE", "fnode_bucket_location_data")
 
     # L2: Boundary_Interactions
-    if INCLUDE_DIFFUSION and not MULTISCALE_DIFFUSION:
-        model.newLayer("L2_ECM_Boundary_Interactions").addAgentFunction("ECM", "ecm_boundary_concentration_conditions")
     if INCLUDE_FIBRE_NETWORK:
         model.newLayer("L2_FNODE_Boundary_Interactions").addAgentFunction("FNODE", "fnode_boundary_interaction")
     if INCLUDE_FIBRE_NETWORK and INCLUDE_CELLS and INCLUDE_NETWORK_REMODELING:
@@ -183,39 +171,19 @@ def configure_layers(ctx):
         model.newLayer("L2_FNODE_Remodel_Apply").addAgentFunction("FNODE", "fnode_apply_remodel_updates")
         model.newLayer("L2_FNODE_Update_Links").addAgentFunction("FNODE", "fnode_update_links")
 
-    # A parent must receive its full exchange before division or death.
-    aggregate = config.get("DIFFUSION_AGGREGATE_EXCHANGE", False)
-
-    def add_cell_cycle_layers():
-        if INCLUDE_CELLS and INCLUDE_CELL_CYCLE:
-            model.newLayer("L3_Cell_MaxID_Update").addAgentFunction("CELL", "cell_MaxID_update")
-            model.newLayer("L3_Cell_Cycle").addAgentFunction("CELL", "cell_cycle")
-            if INCLUDE_FOCAL_ADHESIONS:
-                model.newLayer("L3_Cell_Bucket_PostCycle").addAgentFunction("CELL", "cell_bucket_location_data")
-                model.newLayer("L3_FOCAD_PostCycle_Update").addAgentFunction("FOCAD", "focad_post_cycle_update")
-
-    if not aggregate:
-        if INCLUDE_CELLS and INCLUDE_DIFFUSION:
-            model.newLayer("L3_Metabolism").addAgentFunction("CELL", "cell_ecm_interaction_metabolism")
-        add_cell_cycle_layers()
+    if MOVING_BOUNDARIES:
+        model.newLayer("L3_ECM_Mechanics").addAgentFunction("ECM", "ecm_ecm_interaction")
     if INCLUDE_DIFFUSION:
-        # L4_ECM_Csp_Update
-        model.newLayer("L4_ECM_Csp_Update").addAgentFunction("ECM", "ecm_Csp_update")
-        if HETEROGENEOUS_DIFFUSION and INCLUDE_FIBRE_NETWORK:
-            model.newLayer("L4_ECM_Dsp_Update").addAgentFunction("ECM", "ecm_Dsp_update")
-        if INCLUDE_CELLS and (ORGANOID_ASSAY or MONOLAYER_ASSAY) and INCLUDE_LUMEN and HETEROGENEOUS_DIFFUSION:
-            model.newLayer("L4_ECM_Dsp_Lumen_Update").addAgentFunction("ECM", "ecm_Dsp_lumen_update")
-    # ECM spring/damping forces run once on the parent clock. In compatibility
-    # mode this function also performs the historical concentration update.
-    if INCLUDE_DIFFUSION or MOVING_BOUNDARIES:
-        model.newLayer("L5_Diffusion").addAgentFunction("ECM", "ecm_ecm_interaction")
-    if MULTISCALE_DIFFUSION:
         ctx.add_multiscale_diffusion_layers()
-    if aggregate:
-        add_cell_cycle_layers()
-    if INCLUDE_DIFFUSION:
-        # L6_Diffusion_Boundary (called twice to ensure concentration at boundaries is properly shown visually)
-        model.newLayer("L6_Diffusion_Boundary").addAgentFunction("ECM", "ecm_boundary_concentration_conditions")
+
+    # Credit the parent before division or death.
+    if INCLUDE_CELLS and INCLUDE_CELL_CYCLE:
+        model.newLayer("L6_Cell_MaxID_Update").addAgentFunction("CELL", "cell_MaxID_update")
+        model.newLayer("L6_Cell_Cycle").addAgentFunction("CELL", "cell_cycle")
+        if INCLUDE_FOCAL_ADHESIONS:
+            model.newLayer("L6_Cell_Bucket_PostCycle").addAgentFunction("CELL", "cell_bucket_location_data")
+            model.newLayer("L6_FOCAD_PostCycle_Update").addAgentFunction("FOCAD", "focad_post_cycle_update")
+
     if INCLUDE_FIBRE_NETWORK:
         # L7_Fibre_Network Mechanical interactions
         model.newLayer("L7_FNODE_Repulsion").addAgentFunction("FNODE", "fnode_fnode_spatial_interaction")
@@ -269,5 +237,5 @@ def configure_layers(ctx):
             # Refresh the ECM Array3D after ecm_move.  Otherwise vasc_move
             # consumes the pre-force/pre-move velocity broadcast in L1.
             model.newLayer("L8_ECM_Locations_Post_Move").addAgentFunction(
-                "ECM", "multiscale_ecm_velocity_output" if MULTISCALE_DIFFUSION else "ecm_grid_location_data")
+                "ECM", "multiscale_ecm_velocity_output")
             model.newLayer("L8_VASC_Movement").addAgentFunction("VASC", "vasc_move")

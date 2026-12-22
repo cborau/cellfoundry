@@ -19,6 +19,20 @@ class DiffusionClockTests(unittest.TestCase):
         for group in groups:
             self.assertEqual(group.dt * group.substeps, 1.0)
 
+    def test_cfl_only_is_automatic_and_long_clocks_check_convergence(self):
+        groups = plan_diffusion(600, None, [1700, 5, 0], [20] * 3)
+        self.assertEqual([(g.substeps, g.early_exit) for g in groups],
+                         [(17000, True), (50, False), (1, False)])
+        full, = plan_diffusion(600, None, [1700], [20] * 3, early_exit=[False])
+        self.assertEqual(full.substeps, 17000)
+        self.assertFalse(full.early_exit)
+
+    def test_no_timestep_override_or_cells_requires_no_exchange_inputs(self):
+        config = self.diffusion_config(INCLUDE_CELLS=False)
+        del config["TIME_STEP_DIFFUSION"]
+        group, = validate_diffusion_parameters(config)
+        self.assertEqual(group.substeps, 4)
+
     def test_oxygen_and_protein_example(self):
         groups = plan_diffusion(600.0, [600.0] * 3, [1000, 50, 5], [20, 20, 20])
         self.assertEqual([g.substeps for g in groups], [10000, 500, 50])
@@ -50,13 +64,12 @@ class DiffusionClockTests(unittest.TestCase):
                     validate_diffusion_parameters(self.diffusion_config(**{name: value}))
 
     def test_aggregated_exchange_validates_its_physical_inputs(self):
-        config = self.diffusion_config(DIFFUSION_AGGREGATE_EXCHANGE=True, INCLUDE_CELLS=True,
+        config = self.diffusion_config(INCLUDE_CELLS=True,
                                        ECM_VOXEL_VOLUME=1.0, DE_NOVO_PRODUCTION=[0],
                                        INIT_CELL_CONSUMPTION_RATES=[1.0], INIT_CELL_PRODUCTION_RATES=[0.0],
                                        INIT_CELL_REACTION_RATES=[0.0])
         validate_diffusion_parameters(config)
-        for key, value in (("DIFFUSION_AGGREGATE_EXCHANGE", 1), ("INCLUDE_CELLS", False),
-                           ("ECM_VOXEL_VOLUME", 0), ("DE_NOVO_PRODUCTION", [2]),
+        for key, value in (("ECM_VOXEL_VOLUME", 0), ("DE_NOVO_PRODUCTION", [2]),
                            ("INIT_CELL_CONSUMPTION_RATES", [-1.0]),
                            ("INIT_CELL_PRODUCTION_RATES", [math.nan]), ("INIT_CELL_REACTION_RATES", [])):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):

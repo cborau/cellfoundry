@@ -26,7 +26,7 @@ def config_for(variant):
                   CELL_CELL_ADHESION_RANGE_RADIUS_MULTIPLIER=1.,
                   MAX_FOCAD_ARM_LENGTH_RADIUS_MULTIPLIER=2.,
                   BROWNIAN_MOTION_STRENGTH_FACTOR=[2.] * 3,
-                  MOVING_BOUNDARIES=False, MULTISCALE_DIFFUSION=False,
+                  MOVING_BOUNDARIES=False,
                   INCLUDE_VASCULAR_CELL_RECRUITMENT=False,
                   INCLUDE_NETWORK_REMODELING=False,
                   INCLUDE_CELL_FNODE_REPULSION=False,
@@ -176,15 +176,14 @@ class VariantContracts(unittest.TestCase):
 
     def test_organoid_full_schedule_matches_core_optional_features(self):
         flags = dict(INCLUDE_VASCULARIZATION=True, INCLUDE_VASCULAR_CELL_RECRUITMENT=True,
-                     INCLUDE_DIFFUSION=True, MULTISCALE_DIFFUSION=True, MONOLAYER_ASSAY=False,
+                     INCLUDE_DIFFUSION=True, MONOLAYER_ASSAY=False,
                      MOVING_BOUNDARIES=True, INCLUDE_CELLS=True, INCLUDE_FOCAL_ADHESIONS=True,
                      ORGANOID_ASSAY=True, INCLUDE_LUMEN=True, INCLUDE_FIBRE_NETWORK=True,
                      INCLUDE_NETWORK_REMODELING=True, INCLUDE_CELL_CYCLE=True,
                      HETEROGENEOUS_DIFFUSION=True, INCLUDE_CELL_CELL_INTERACTION=True,
                      INCLUDE_CELL_FNODE_REPULSION=True)
-        for enabled, aggregate in ((False, False), (True, False), (True, True)):
+        for enabled in (False, True):
             config = {name: value and enabled for name, value in flags.items()}
-            config["DIFFUSION_AGGREGATE_EXCHANGE"] = aggregate
             model = _FakeModel()
             ctx = VariantContext(model, config, ROOT)
             ctx.add_multiscale_diffusion_layers = lambda: model.events.append(

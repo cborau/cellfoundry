@@ -34,7 +34,7 @@ FLAMEGPU_AGENT_FUNCTION(multiscale_cell_exchange, flamegpu::MessageArray3D, flam
     return flamegpu::ALIVE;
   }
 
-  // Use the same nearest-grid mapping as cell_ecm_interaction_metabolism.
+  // Map the cell to the nearest grid index within the current boundaries.
   const float xyz[3] = {FLAMEGPU->getVariable<float>("x"), FLAMEGPU->getVariable<float>("y"),
                         FLAMEGPU->getVariable<float>("z")};
   unsigned int grid[3] = {};

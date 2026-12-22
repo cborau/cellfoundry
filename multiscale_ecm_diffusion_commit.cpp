@@ -11,7 +11,7 @@
  *   - C_SP_MACRO updated for every species at this agent's grid position
  *
  * Notes:
- *   Runs once per main timestep. With aggregated exchange this restores the concentration buffer before CELL accounting.
+ *   Runs once per main timestep and restores the concentration buffer before CELL accounting.
  */
 FLAMEGPU_AGENT_FUNCTION(multiscale_ecm_diffusion_commit, flamegpu::MessageNone, flamegpu::MessageNone) {
   // Agent array variables and macro-property dimensions

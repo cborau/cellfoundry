@@ -81,11 +81,14 @@ COPY_EXCLUDE_SUFFIXES = {".db"}
 # Relative paths (from project root) of .cpp files that contain
 # ``const uint32_t ECM_POPULATION_SIZE = <val>;``
 CPP_ECM_POP_RELNAMES = [
-    "ecm_Csp_update.cpp",
-    "ecm_ecm_interaction.cpp",
-    "ecm_boundary_concentration_conditions.cpp",
-    "cell_ecm_interaction_metabolism.cpp",
     "cell_move.cpp",
+    "ecm_vasc_Csp_update.cpp",
+    "multiscale_cell_account.cpp",
+    "multiscale_cell_exchange.cpp",
+    "multiscale_ecm_diffusion_commit.cpp",
+    "multiscale_ecm_diffusion_prepare.cpp",
+    "multiscale_ecm_diffusion_step.cpp",
+    "vasc_ecm_cell_spawn.cpp",
 ]
 
 # Regex patterns
