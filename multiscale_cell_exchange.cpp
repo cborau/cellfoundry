@@ -71,11 +71,14 @@ FLAMEGPU_AGENT_FUNCTION(multiscale_cell_exchange, flamegpu::MessageArray3D, flam
       return flamegpu::ALIVE;
     }
     const unsigned int de_novo = FLAMEGPU->environment.getProperty<unsigned int>("DE_NOVO_PRODUCTION", i);
-    // Reserve at most the initial pool, even if the voxel stays empty for
-    // the whole parent interval. Scale both terms of production*(sat - C).
+    // Bound secretion by the starting pool even if the voxel stays empty.
+    // Only production is capped. With simultaneous uptake, a low pool can
+    // shift the balance from net secretion to net uptake.
     if (!de_novo && sat > 0.0f && production > 0.0f) {
       production = fminf(production, amount / (volume * sat * dt));
     }
+    // At extracellular concentration C, net secretion is a - b*C [amount/s].
+    // Divide by voxel volume to obtain this cell's contribution to dC/dt.
     const float a = volume * production * sat;
     const float b = volume * (production + uptake);
     if (!isfinite(a / voxel_volume) || !isfinite(b / voxel_volume)) {

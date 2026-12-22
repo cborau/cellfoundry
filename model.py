@@ -8,7 +8,7 @@
 # | IMPORTS                                                            |
 # +====================================================================+
 import sys as _sys
-import sys                                     # keep 'sys' available for existing usage
+import sys
 import pathlib
 _ORIGINAL_ARGV = list(_sys.argv)          # snapshot BEFORE pyflamegpu touches sys.argv
 from helper_module import parse_model_args
@@ -208,16 +208,30 @@ INCLUDE_DIFFUSION = False
 N_SPECIES = 3
 # Use check_hard_coded_values.py to automatically update all c++ files using N_SPECIES
 # Use tools/resize_array_variables.py to automatically resize all per-species arrays.
-DIFFUSION_COEFF_MULTI = [5.0, 5.0, 5.0]  # diffusion coefficient in [um^2/s] per specie
-TIME_STEP_DIFFUSION = None  # optional per-species upper limits [s]. None uses the CFL bound alone.
-DIFFUSION_MIN_SPACING = None  # [um] optional minimum neighbor distances for the run; None estimates them from boundary speeds and duration.
-DIFFUSION_CFL_SAFETY = 0.9  # explicit diffusion uses at most this fraction of its positivity limit
-DIFFUSION_MAX_SUBSTEPS = 1000000  # fail clearly if an explicit species becomes impractically expensive
-DIFFUSION_EARLY_EXIT = None  # automatic for all species. Set False per species to require the full transient.
-DIFFUSION_CHECK_INTERVAL = 100  # no convergence checks for clocks this short or shorter
+DIFFUSION_COEFF_MULTI = [5.0, 5.0, 5.0]  # diffusivity [um^2/s] in species order
+
+# None uses the CFL stability limit alone. A list sets maximum substep durations [s] by species.
+# With a 1 s main step, [0.0025, 0.005, 1.0] requests at least 400, 200 and 1 substeps for
+# species 0, 1 and 2. A tighter CFL limit increases the corresponding count.
+TIME_STEP_DIFFUSION = None
+# None estimates minimum spacing from boundary motion. [8.0, 10.0, 10.0] gives lower bounds
+# in x, y, z [um] for a 10 um grid that may compress by 20% along x.
+DIFFUSION_MIN_SPACING = None
+DIFFUSION_CFL_SAFETY = 0.9  # fraction of the explicit diffusion stability limit
+DIFFUSION_MAX_SUBSTEPS = 1000000  # reject plans exceeding this count per species per main step
+
+# None allows every species to stop early. A list has one boolean per species.
+# [True, False, False] allows only species 0 to stop early. Species 1 and 2 run every substep.
+# [False, False, False] runs all three species through their full transient.
+DIFFUSION_EARLY_EXIT = None
+# Only groups with more substeps than the interval are checked. All species in a group must pass.
+DIFFUSION_CHECK_INTERVAL = 100  # with 400 planned substeps, check after 100, 200 and 300
 DIFFUSION_REL_TOL = 1e-5  # relative tolerance on estimated remaining field drift
 DIFFUSION_ABS_TOL = 1e-8  # absolute tolerance in concentration units
 ECM_DEGRADATION_RATE_MULTI = [0.0, 0.0, 0.0]  # first-order ECM degradation (or decay) [1/s] per species (0 = no degradation)
+# One row per species, ordered [+x, -x, +y, -y, +z, -z]. INIT applies during the first main
+# step and FIXED throughout the run. [1, 0, -1, -1, -1, -1] prescribes 1 at +x and 0 at -x
+# and leaves the y and z faces unconstrained by this row. Missing neighbors have zero flux.
 BOUNDARY_CONC_INIT_MULTI = [[2.5, 2.5, 2.5, 2.5, 2.5, 2.5],
                             [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                             [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]  # add as many lines as different species
@@ -342,12 +356,15 @@ INIT_CELL_CONCENTRATION_VALS = [2.5, 2.5, 2.5]  # initial concentration of each 
 # Reference concentrations (actual per-agent mass is computed at init using per-type volume & conc multiplier).
 INIT_CELL_CONC_MASS_VALS = [x for x in INIT_CELL_CONCENTRATION_VALS]
 INIT_ECM_SAT_CONCENTRATION_VALS = [0.0, 0.0, 0.0]  # initial saturation concentration of each species on the ECM agents
-INIT_CELL_CONSUMPTION_RATES = [0.0, 0.0, 0.0]  # base consumption rate of each species by the CELL agents 
-INIT_CELL_PRODUCTION_RATES = [0.0, 0.0, 0.0]  # base production rate of each species by the CELL agents 
-DE_NOVO_PRODUCTION = [0, 0, 0]  # [bool per species] 1 = cells synthesise this species de-novo (no intracellular-pool
-                                # depletion on secretion; PhysiCell-style source term). 0 = mass-conservative:
-                                # the cell can only secrete what it already holds in its intracellular pool.
-INIT_CELL_REACTION_RATES = [0.0, 0.0, 0.0]  # base metabolic reaction rates of each species by the CELL agents 
+INIT_CELL_CONSUMPTION_RATES = [0.0, 0.0, 0.0]  # uptake rate constants [1/s] by species
+INIT_CELL_PRODUCTION_RATES = [0.0, 0.0, 0.0]  # production rate constants [1/s] by species
+# [0, 1, 0] allows de novo secretion of species 1 without debiting its intracellular pool.
+# For species 0 and 2 the available amount at the start of the main step limits secretion.
+DE_NOVO_PRODUCTION = [0, 0, 0]
+# Intracellular reactions run once per main step after exchange. With [0.1, 0.2, 0.0] 1/s,
+# a 1 s step and unit cell-type multiplier, species 0 loses 10% of its amount and species 1
+# gains 20% of the remaining amount of species 0. Higher indices have no intracellular reaction.
+INIT_CELL_REACTION_RATES = [0.0, 0.0, 0.0]
 
 # Species index mapping for death pathways
 OXYGEN_SPECIES_INDEX = 0    # index into C_sp[] used as oxygen proxy in cell_cycle
@@ -2774,6 +2791,9 @@ def _build_default_layers():
     if MOVING_BOUNDARIES:
         model.newLayer("L3_ECM_Mechanics").addAgentFunction("ECM", "ecm_ecm_interaction")
     if INCLUDE_DIFFUSION:
+        # CELL metabolism spans three stages in DiffusionEngine.add_layers().
+        # multiscale_cell_exchange collects rates, multiscale_ecm_diffusion_step applies them
+        # at each substep, and multiscale_cell_account updates cell amounts and reactions.
         _DIFFUSION_ENGINE.add_layers()
 
     # Credit the parent before division or death.

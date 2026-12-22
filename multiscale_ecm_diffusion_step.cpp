@@ -132,8 +132,9 @@ FLAMEGPU_AGENT_FUNCTION(multiscale_ecm_diffusion_step, flamegpu::MessageArray3D,
       auto losses = FLAMEGPU->environment.getMacroProperty<float, N_SPECIES, ECM_POPULATION_SIZE>("EXCHANGE_LOSS");
       source = sources[i][voxel];
       loss = losses[i][voxel];
-      // One backward Euler solve for all the cells sharing this voxel.
-      // Use the increment form for weak sinks to avoid rounding 1+h*B to 1,
+      // For all cells sharing this voxel, dC/dt = source - loss*C.
+      // Backward Euler gives C_new = (C_after_decay + h*source) / (1 + h*loss).
+      // Use the increment form for weak sinks to avoid rounding 1+h*loss to 1,
       // and the quotient for stiff sinks to avoid subtracting almost all C.
       if (h * loss < 0.5f) {
         next += h * (source - loss * next) / (1.0f + h * loss);

@@ -33,6 +33,8 @@ FLAMEGPU_AGENT_FUNCTION(multiscale_cell_account, flamegpu::MessageNone, flamegpu
     const float a = FLAMEGPU->getVariable<float, N_SPECIES>("exchange_source", i);
     const float b = FLAMEGPU->getVariable<float, N_SPECIES>("exchange_loss", i);
     const unsigned int de_novo = FLAMEGPU->environment.getProperty<unsigned int>("DE_NOVO_PRODUCTION", i);
+    // The mean includes the last concentration held over any skipped substeps.
+    // Integrating b*C - a gives this cell's net uptake over the full main step.
     const float mean = (float)final_c[i][voxel] + (float)offset[i][voxel];
     const float delta = dt * (b * mean - a);
     amount[i] = previous + (de_novo && delta < 0.0f ? 0.0f : delta);
@@ -41,8 +43,8 @@ FLAMEGPU_AGENT_FUNCTION(multiscale_cell_account, flamegpu::MessageNone, flamegpu
       return flamegpu::ALIVE;
     }
     amount[i] = fmaxf(amount[i], 0.0f); // Roundoff at finite-pool exhaustion.
-    // Keep the existing intracellular reaction on the parent clock. The
-    // second reaction uses the already updated amount of species zero.
+    // Once per main step, consume species 0 before computing production of
+    // species 1 from the remaining amount of species 0.
     const float reaction = FLAMEGPU->getVariable<float, N_SPECIES>("k_reaction", i);
     if (i == 0) amount[i] -= dt * reaction * amount[0];
     if (i == 1) amount[i] += dt * reaction * amount[0];
