@@ -8,7 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from helper_module import (exchange_capacity, expected_min_diffusion_spacing, plan_diffusion,
                            substep_count, validate_diffusion_parameters)
-from tools.validate_multiscale_diffusion import validate
+from manual_tests.validate_multiscale_diffusion import validate
 
 
 class DiffusionClockTests(unittest.TestCase):

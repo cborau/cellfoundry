@@ -1,6 +1,6 @@
 """Verify the production CELL/ECM exchange and stopping policy on small GPU grids.
 
-Run python tools/validate_diffusion_exchange.py --output exchange.json
+Run python manual_tests/validate_diffusion_exchange.py --output exchange.json
 Add --benchmark for a 600-second parent step and an independent NumPy check.
 No changes to model.py, RTC literals or the configured production grid.
 """
@@ -15,7 +15,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools.validate_multiscale_diffusion import reference_step, run_gpu
+from manual_tests.validate_multiscale_diffusion import reference_step, run_gpu
 
 
 UNIT_RADIUS = (3 / (4 * math.pi)) ** (1 / 3)

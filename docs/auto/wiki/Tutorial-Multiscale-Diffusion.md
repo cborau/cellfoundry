@@ -344,7 +344,7 @@ When correction has positive capacity, each voxel has one 4-byte head and each c
 
 `CELL_EXCHANGE_CAPACITY = None` reserves `MAX_EXPECTED_N_CELLS` slots per finite species with a positive initial production rate. For one million expected cells and one such species, the records require about 22.9 MiB. `CELL_EXCHANGE_CAPACITY = 100000` reserves about 2.29 MiB for up to 100,000 simultaneous cell-species pairs across the grid. This setting also covers variants that enable production dynamically. An overflow rejects the run before transport. A candidate-free configuration with zero capacity allocates no list.
 
-To compare both settings on matched, fixed-step simulations, run `python tools/benchmark_cell_exchange.py --output result_files/exchange.json`. The benchmark varies cell count and the fraction of cells starting with low stores. It uses a closed 50 × 40 × 25 grid, four 1 s main steps and eight substeps per step. The JSON includes timings, mass drift and errors against a float64 reference. Run `python tools/validate_diffusion_exchange.py` for smaller checks of finite stocks, early exit and external supply.
+To compare both settings on matched, fixed-step simulations, run `python tools/benchmark_cell_exchange.py --output result_files/exchange.json`. The benchmark varies cell count and the fraction of cells starting with low stores. It uses a closed 50 × 40 × 25 grid, four 1 s main steps and eight substeps per step. The JSON includes timings, mass drift and errors against a float64 reference. Run `python manual_tests/validate_diffusion_exchange.py` for smaller checks of finite stocks, early exit and external supply.
 
 Single-run output reports executed and planned substeps, early exits and the subset of roundoff stops for eligible groups. Saved model configurations include `DIFFUSION_STATISTICS` for every group. Ensemble runs do not report per-run counters.
 
@@ -420,7 +420,7 @@ Stability alone does not establish accuracy. Compare results at smaller diffusio
 The exchange validator runs the GPU kernels on small grids. It checks shared uptake with 2 and 128 cells, depletion, heterogeneous diffusion, secretion, cell reactions, replenishment by fixed faces and vessel floors, early exit and invalid inputs. It also checks a closed voxel with deliberately loose field tolerance. With `--benchmark`, it compares two 600-second intervals against full subcycling and a separate float64 calculation. Three paired runs alternate execution order. Timings include in-step validation and exclude kernel compilation and initial population construction.
 
 ```powershell
-python tools/validate_diffusion_exchange.py --benchmark --output result_files/exchange_checks.json
+python manual_tests/validate_diffusion_exchange.py --benchmark --output result_files/exchange_checks.json
 ```
 
 In the benchmark, an 11 × 5 × 5 grid with 20 µm spacing starts at 0.2 with both X faces held at 1. A central 8 µm radius cell consumes at 1 s⁻¹. A diffusivity of 1,700 µm²/s gives 17,000 planned substeps per interval. This is a numerical test. Use your own geometry, rates, decision thresholds and output schedule when evaluating speed and accuracy for an assay.
@@ -429,13 +429,13 @@ Start with CPU clock and model-wiring checks:
 
 ```powershell
 python -m unittest manual_tests.test_multiscale_diffusion manual_tests.test_model_initialization_and_layers
-python tools/validate_multiscale_diffusion.py
+python manual_tests/validate_multiscale_diffusion.py
 ```
 
 Without `--gpu`, the validation script runs NumPy reference and clock checks. To exercise the GPU kernels and export their small test grids:
 
 ```powershell
-python tools/validate_multiscale_diffusion.py --gpu --save-data-to-file --results-dir result_files/multiscale_validation --output result_files/multiscale_validation/report.json
+python manual_tests/validate_multiscale_diffusion.py --gpu --save-data-to-file --results-dir result_files/multiscale_validation --output result_files/multiscale_validation/report.json
 ```
 
 Successful execution finishes with a JSON report. Failed numerical checks raise an error. The isolated grids use production diffusion functions with array dimensions adapted in memory; they do not resize the repository's C++ files.
@@ -464,7 +464,7 @@ The plotting tool compares the planar example with an analytical solution, and n
 ```powershell
 python model.py --overrides configs/multiscale_diffusion.json --result-dir result_files/multiscale_diffusion_review/full_model/diffusion
 Copy-Item configs/multiscale_diffusion.json result_files/multiscale_diffusion_review/full_model/diffusion/parameters.json
-python tools/validate_multiscale_diffusion.py --gpu --save-data-to-file --results-dir result_files/multiscale_diffusion_review/numerical --output result_files/multiscale_diffusion_review/report.json
+python manual_tests/validate_multiscale_diffusion.py --gpu --save-data-to-file --results-dir result_files/multiscale_diffusion_review/numerical --output result_files/multiscale_diffusion_review/report.json
 python tools/plot_multiscale_diffusion_validation.py --results-dir result_files/multiscale_diffusion_review
 ```
 

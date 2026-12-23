@@ -20,7 +20,7 @@ import pyflamegpu as fg
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from helper_module import validate_diffusion_parameters
-from tools.validate_multiscale_diffusion import build_transport_model, reference_step
+from manual_tests.validate_multiscale_diffusion import build_transport_model, reference_step
 
 
 DIMS = [50, 40, 25]

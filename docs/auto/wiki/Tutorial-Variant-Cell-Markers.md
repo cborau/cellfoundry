@@ -274,7 +274,7 @@ Then run the same variant with `--overrides <path>`. These diffusion values assu
 The repeatable validation command is:
 
 ```sh
-python tools/validate_cell_markers.py
+python manual_tests/validate_cell_markers.py
 python -m unittest manual_tests.test_cell_markers
 ```
 

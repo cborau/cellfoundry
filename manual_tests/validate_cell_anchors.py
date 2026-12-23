@@ -1,7 +1,7 @@
 """GPU checks of optional anchors, division, nucleus mechanics and VTK output.
 
-Run with flamegpu_py310: python tools/validate_cell_anchors.py
-Uses a private source copy with explicitly synchronized fixture constants.
+Run python manual_tests/validate_cell_anchors.py on a CUDA device.
+The model and its RTC constants are prepared in an isolated source tree.
 """
 import argparse
 import json
@@ -15,7 +15,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools.validate_variant_refactor import prepare_workspace
+from manual_tests._model_workspace import prepare_workspace
 from optimizer.optimize import run_trial_subprocess, OptimizationError
 
 
@@ -176,5 +176,5 @@ def validate(output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "tmp/anchor_refactor/division")
+    parser.add_argument("--output", type=Path, default=ROOT / "tmp/cell_anchors_validation")
     validate(parser.parse_args().output)

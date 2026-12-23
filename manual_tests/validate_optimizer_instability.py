@@ -1,7 +1,7 @@
 """Exercise production instability guards through native FLAMEGPU and Optuna.
 
-Run in flamegpu_py310. Each study rejects a bad sample then completes a good
-sample. No checked-in model parameters or kernels are modified.
+Run python manual_tests/validate_optimizer_instability.py on a CUDA device.
+Each study must prune the unstable trial and complete the following valid trial.
 """
 import argparse
 import json
@@ -63,7 +63,7 @@ pickle.dump({"score": 1.}, open(output / "output_data_0.pickle", "wb"))
 def validate(output):
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    script = output / "model.py"
+    script = output / "instability_model.py"
     script.write_text(SCRIPT.replace("ROOT_PATH", repr(str(ROOT))), encoding="utf-8")
     OBJECTIVE_REGISTRY["guard_test"] = lambda results, reference, **kwargs: (results["score"], "ok")
     report = {}
@@ -90,5 +90,5 @@ def validate(output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "tmp/anchor_refactor/instability")
+    parser.add_argument("--output", type=Path, default=ROOT / "tmp/optimizer_instability_validation")
     validate(parser.parse_args().output)

@@ -1,7 +1,6 @@
 """Variant configuration, schema, initialization, metrics and schedule contracts.
 
-Run: python -m unittest manual_tests.test_variant_api
-No CUDA is required; GPU/optimizer/output checks are in tools/validate_variant_refactor.py.
+Run the CPU checks with python -m unittest manual_tests.test_variant_api.
 """
 from copy import deepcopy
 from pathlib import Path

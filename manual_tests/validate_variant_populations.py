@@ -1,6 +1,6 @@
 """Native GPU test of variant IDs, births, bucket endpoints and dense macro slots.
 
-Run with flamegpu_py310: python tools/validate_variant_populations.py
+Run python manual_tests/validate_variant_populations.py on a CUDA device.
 Uses a tiny synthetic model, with no files written and no biological assumptions.
 """
 from pathlib import Path

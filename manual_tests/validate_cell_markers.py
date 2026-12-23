@@ -1,7 +1,7 @@
 """Validate the complete marker tutorial through model.py and saved outputs.
 
-Run: python tools/validate_cell_markers.py --output tmp/cell_markers_validation
-Use flamegpu_py310. The model/checker runs in an isolated source copy.
+Run python manual_tests/validate_cell_markers.py --output tmp/cell_markers_validation
+on a CUDA device. The model runs in an isolated source tree.
 """
 import argparse
 import json
@@ -13,7 +13,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools.validate_variant_refactor import prepare_workspace
+from manual_tests._model_workspace import prepare_workspace
 from optimizer.optimize import run_trial_subprocess
 
 
@@ -53,8 +53,7 @@ def validate(output):
                     assert cell["own_marker_count"] == int(frame["step"] <= lifetime)
                 assert all(m["age_steps"] == frame["step"] for m in frame["markers"])
 
-            # Independent geometric check of every ECM node's exposure, not just
-            # agreement between two versions of the GPU accumulation code.
+            # Count markers within each ECM node's detection radius independently on the CPU.
             points = final_ecm[["x", "y", "z"]].to_numpy()
             markers = np.array([[m[axis] for axis in ("x", "y", "z")] for m in first_markers])
             distances2 = ((points[:, None, :] - markers[None, :, :]) ** 2).sum(axis=2)

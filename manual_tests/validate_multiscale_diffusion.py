@@ -1,6 +1,6 @@
 """Numerical verification of CellFoundry's production diffusion kernels.
 
-Run: python tools/validate_multiscale_diffusion.py --gpu --output report.json
+Run python manual_tests/validate_multiscale_diffusion.py --gpu --output report.json
 Without --gpu this runs the scheduler and independent NumPy reference only.
 The GPU harness imports the production DiffusionEngine. It specializes RTC
 dimensions in memory and leaves the configured grid and sources untouched.

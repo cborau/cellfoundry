@@ -1,6 +1,6 @@
 """Plot exported GPU concentrations against independently evaluated references.
 
-Run after tools/validate_multiscale_diffusion.py and the full-model demo.
+Run after manual_tests/validate_multiscale_diffusion.py and the full-model demo.
 The continuum references are closed-form Fourier series/cosine solutions;
 the heterogeneous reference uses a separately assembled sparse matrix exponential.
 No FLAMEGPU transport code is used to calculate these reference curves.
